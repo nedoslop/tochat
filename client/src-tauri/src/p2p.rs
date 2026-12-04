@@ -1,3 +1,5 @@
+mod secure;
+
 use std::collections::HashSet;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
@@ -8,6 +10,8 @@ use tokio::sync::mpsc;
 use tokio::time::{self, Instant, MissedTickBehavior};
 
 use crate::protocol::{ClientMsg, P2pSignal};
+pub use secure::SecureLanProbe;
+use secure::SECURE_PACKET_SIZE;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
@@ -28,6 +32,7 @@ pub struct LanProbe {
 pub async fn check_lan(
     local_ip: Ipv4Addr,
     peer: i64,
+    protection: Option<SecureLanProbe>,
     ws: mpsc::UnboundedSender<ClientMsg>,
     mut signals: mpsc::Receiver<(u64, P2pSignal)>,
 ) -> Result<(), String> {
@@ -38,10 +43,12 @@ pub async fn check_lan(
     let nonce = random_nonce()?;
     // The challenge stays off the signaling channel and must come back via UDP.
     let challenge = random_nonce()?;
+    let secure = protection.is_some().then_some(true);
 
     let offer = P2pSignal {
         attempt_id: hex::encode(nonce),
         candidates: vec![local_address],
+        secure,
         reply_to: None,
     };
     ws.send(ClientMsg::P2pSignal {
@@ -57,7 +64,7 @@ pub async fn check_lan(
     let mut routes = HashSet::new();
     let mut confirmed = false;
     // An extra byte lets us reject oversized datagrams even when the OS truncates them.
-    let mut buffer = [0; PACKET_SIZE + 1];
+    let mut buffer = [0; SECURE_PACKET_SIZE + 1];
 
     loop {
         tokio::select! {
@@ -65,12 +72,18 @@ pub async fn check_lan(
                 if confirmed {
                     return Ok(());
                 }
+                if protection.is_some() {
+                    return Err("No authenticated LAN reply. Run the encrypted check on both devices with the same pre-shared key.".into());
+                }
                 return Err("No direct LAN reply. Run the check on both devices while the chat is open.".into());
             }
             incoming = signals.recv() => {
                 let Some((from_session, signal)) = incoming else {
                     return Err("Server connection closed".into());
                 };
+                if signal.secure.unwrap_or(false) != protection.is_some() {
+                    continue;
+                }
                 let mut remote_nonce = [0; 16];
                 if hex::decode_to_slice(&signal.attempt_id, &mut remote_nonce).is_err()
                     || signal.reply_to.is_some() && remote_nonce != nonce
@@ -82,6 +95,7 @@ pub async fn check_lan(
                     let reply = P2pSignal {
                         attempt_id: signal.attempt_id,
                         candidates: vec![local_address],
+                        secure,
                         reply_to: Some(from_session),
                     };
                     ws.send(ClientMsg::P2pSignal { to: peer, signal: reply })
@@ -90,24 +104,50 @@ pub async fn check_lan(
             }
             _ = interval.tick() => {
                 for &(address, nonce) in &routes {
-                    let _ = socket.send_to(&encode_packet(PROBE, nonce, challenge), address).await;
+                    let frame = encode_probe(protection.as_ref(), PROBE, nonce, challenge)?;
+                    let _ = socket.send_to(&frame, address).await;
                 }
             }
             result = socket.recv_from(&mut buffer) => {
                 let (size, address) = result.map_err(|error| format!("LAN socket error: {error}"))?;
-                let Some((kind, nonce, echo)) = decode_packet(&buffer[..size]) else { continue };
+                if !routes.iter().any(|(candidate, _)| *candidate == address) {
+                    continue;
+                }
+                let Some((kind, nonce, echo)) = decode_probe(protection.as_ref(), &buffer[..size]) else { continue };
                 if !routes.contains(&(address, nonce)) {
                     continue;
                 }
                 if kind == PROBE {
-                    let _ = socket.send_to(&encode_packet(ACK, nonce, echo), address).await;
-                } else if echo == challenge && !confirmed {
+                    let frame = encode_probe(protection.as_ref(), ACK, nonce, echo)?;
+                    let _ = socket.send_to(&frame, address).await;
+                } else if kind == ACK && echo == challenge && !confirmed {
                     // Keep acknowledging the peer's probes briefly after our own reply arrives.
                     confirmed = true;
                     deadline.as_mut().reset(Instant::now() + REPLY_GRACE);
                 }
             }
         }
+    }
+}
+
+fn encode_probe(
+    protection: Option<&SecureLanProbe>,
+    kind: u8,
+    nonce: Nonce,
+    challenge: Nonce,
+) -> Result<Vec<u8>, String> {
+    match protection {
+        Some(cipher) => cipher
+            .seal(kind, nonce, challenge)
+            .ok_or_else(|| "Could not encrypt LAN probe".into()),
+        None => Ok(encode_packet(kind, nonce, challenge).to_vec()),
+    }
+}
+
+fn decode_probe(protection: Option<&SecureLanProbe>, packet: &[u8]) -> Option<(u8, Nonce, Nonce)> {
+    match protection {
+        Some(cipher) => cipher.open(packet),
+        None => decode_packet(packet),
     }
 }
 
@@ -199,5 +239,19 @@ mod tests {
             .collect();
         assert!(add_routes(&mut routes, candidates, nonce));
         assert_eq!(routes.len(), MAX_ROUTES);
+    }
+
+    #[test]
+    fn secure_probes_do_not_accept_plaintext_or_the_reverse() {
+        let alice = SecureLanProbe::new(&[1; 32], 10, 20);
+        let bob = SecureLanProbe::new(&[1; 32], 20, 10);
+        let plain = encode_probe(None, ACK, [2; 16], [3; 16]).unwrap();
+        let encrypted = encode_probe(Some(&alice), ACK, [2; 16], [3; 16]).unwrap();
+        assert_eq!(decode_probe(Some(&bob), &plain), None);
+        assert_eq!(decode_probe(None, &encrypted), None);
+        assert_eq!(
+            decode_probe(Some(&bob), &encrypted),
+            Some((ACK, [2; 16], [3; 16]))
+        );
     }
 }

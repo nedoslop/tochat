@@ -77,6 +77,18 @@ pub struct WsSession {
     pub writer: JoinHandle<()>,
 }
 
+impl WsSession {
+    pub fn cancel_lan_probe(&mut self, matches_peer: impl FnOnce(i64) -> bool) {
+        if self
+            .lan_probe
+            .as_ref()
+            .is_some_and(|probe| matches_peer(probe.peer))
+        {
+            self.lan_probe = None;
+        }
+    }
+}
+
 /// The currently logged-in user (id + username).
 #[derive(Clone)]
 pub struct Me {

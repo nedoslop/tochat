@@ -236,13 +236,7 @@ async fn cancel_lan_probe(
     let Some(session) = ws.as_mut().filter(|session| session.id == session_id) else {
         return;
     };
-    if session
-        .lan_probe
-        .as_ref()
-        .is_some_and(|probe| matches_peer(probe.peer))
-    {
-        session.lan_probe = None;
-    }
+    session.cancel_lan_probe(matches_peer);
 }
 
 async fn handle_server_msg(

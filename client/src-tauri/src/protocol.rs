@@ -9,6 +9,8 @@ pub const P2P_VERSION: u16 = 1;
 pub struct P2pSignal {
     pub attempt_id: String,
     pub candidates: Vec<SocketAddr>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub secure: Option<bool>,
     /// Omitted for an offer. An answer targets the session that sent the offer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<u64>,

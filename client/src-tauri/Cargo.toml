@@ -26,6 +26,8 @@ base64 = "0.23"
 chacha20poly1305 = "0.11"
 argon2 = "0.6"
 hex = "0.4"
+hkdf = "0.12"
+sha2 = "0.10"
 rodio = "0.23"
 mimalloc = "0.1"
 

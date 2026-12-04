@@ -233,6 +233,13 @@ async def test_p2p_signals_follow_chat_permissions_and_target_the_offering_sessi
         with pytest.raises(asyncio.TimeoutError):
             await recv_type(alice_second_ws, "p2p_signal", timeout=0.25)
 
+        secure_offer = {
+            **offer,
+            "signal": {**offer["signal"], "attempt_id": uuid.uuid4().hex, "secure": True},
+        }
+        await alice_ws.send(json.dumps(secure_offer))
+        assert (await recv_type(bob_ws, "p2p_signal"))["signal"] == secure_offer["signal"]
+
         await bob_legacy_ws.send(json.dumps(answer))
         await bob_legacy_ws.send(json.dumps({"type": "list_pending"}))
         await recv_type(bob_legacy_ws, "pending_chats")

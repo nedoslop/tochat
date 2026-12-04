@@ -147,15 +147,17 @@ pub struct PreSharedKeyCipher {
     key: [u8; 32],
 }
 
+pub fn decode_psk(hex_key: &str) -> Option<[u8; 32]> {
+    let mut key = [0; 32];
+    hex::decode_to_slice(hex_key.trim(), &mut key).ok()?;
+    Some(key)
+}
+
 impl PreSharedKeyCipher {
     pub fn from_hex(hex_key: &str) -> Option<Self> {
-        let bytes = hex::decode(hex_key.trim()).ok()?;
-        if bytes.len() != 32 {
-            return None;
-        }
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&bytes);
-        Some(Self { key })
+        Some(Self {
+            key: decode_psk(hex_key)?,
+        })
     }
 }
 
@@ -201,7 +203,7 @@ pub fn validate_secret(method: EncryptionMethod, secret: &str) -> bool {
     match method {
         EncryptionMethod::None => true,
         EncryptionMethod::SharedPassword => !secret.is_empty(),
-        EncryptionMethod::PreSharedKey => hex::decode(secret.trim()).is_ok_and(|b| b.len() == 32),
+        EncryptionMethod::PreSharedKey => decode_psk(secret).is_some(),
     }
 }
 

@@ -8,9 +8,9 @@ use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::crypto::{validate_secret, EncryptionConfig, EncryptionMethod};
+use crate::crypto::{decode_psk, validate_secret, EncryptionConfig, EncryptionMethod};
 use crate::db::LocalMsg;
-use crate::p2p::{check_lan, LanProbe};
+use crate::p2p::{check_lan, LanProbe, SecureLanProbe};
 use crate::protocol::{ClientMsg, MessageKind, P2pSignal, UserStatus};
 use crate::state::{read_theme, theme_path, user_db_path, AppState};
 use crate::util::{decode_data_url, decode_payload_bytes, now_ms, random_id};
@@ -129,17 +129,34 @@ pub async fn send_p2p_signal(
 #[tauri::command]
 pub async fn check_lan_connection(
     peer: i64,
+    secure: Option<bool>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let me = state.me.read().await;
-    if peer <= 0
-        || !me
-            .as_ref()
-            .is_some_and(|user| user.id > 0 && user.id != peer)
-    {
+    let local_id = state
+        .me
+        .read()
+        .await
+        .as_ref()
+        .map(|user| user.id)
+        .unwrap_or_default();
+    if peer <= 0 || local_id <= 0 || local_id == peer {
         return Err("Select a chat with another user".into());
     }
-    drop(me);
+    let encryption = state.encryption.read().await;
+    let protection = if secure.unwrap_or(false) {
+        let config = encryption.get_config(peer);
+        let key = config
+            .secret
+            .as_deref()
+            .filter(|_| config.method == EncryptionMethod::PreSharedKey)
+            .and_then(decode_psk)
+            .ok_or_else(|| {
+                "Set the same pre-shared key in this chat on both devices".to_string()
+            })?;
+        Some(SecureLanProbe::new(&key, local_id, peer))
+    } else {
+        None
+    };
 
     let (ip, outbound, incoming) = {
         let mut ws = state.ws.lock().await;
@@ -161,8 +178,9 @@ pub async fn check_lan_connection(
         session.lan_probe = Some(LanProbe { peer, signals });
         (ip, session.tx.clone(), incoming)
     };
+    drop(encryption);
 
-    check_lan(ip, peer, outbound, incoming).await
+    check_lan(ip, peer, protection, outbound, incoming).await
 }
 
 fn kind_from_str(s: &str) -> MessageKind {
@@ -912,6 +930,9 @@ pub async fn set_encryption(
     db.set_encryption(peer, m.as_str(), secret.as_deref()).await;
     let mut map = state.encryption.write().await;
     map.set(peer, config);
+    if let Some(session) = state.ws.lock().await.as_mut() {
+        session.cancel_lan_probe(|id| id == peer);
+    }
     Ok(())
 }
 
