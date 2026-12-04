@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use tokio::task::JoinHandle;
 use crate::audio::AudioManager;
 use crate::crypto::{build_cipher, Cipher, EncryptionConfig, EncryptionMethod};
 use crate::db::Database;
+use crate::p2p::LanProbe;
 use crate::protocol::{ClientMsg, UserStatus};
 
 /// Per-peer encryption: config + cached cipher.
@@ -69,6 +71,8 @@ pub struct WsSession {
     pub id: u64,
     pub tx: mpsc::UnboundedSender<ClientMsg>,
     pub p2p_ready: Arc<AtomicBool>,
+    pub lan_ip: Option<Ipv4Addr>,
+    pub lan_probe: Option<LanProbe>,
     pub reader: JoinHandle<()>,
     pub writer: JoinHandle<()>,
 }

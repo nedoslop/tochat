@@ -4,6 +4,7 @@ mod audio;
 mod commands;
 mod crypto;
 mod db;
+mod p2p;
 mod protocol;
 mod sound;
 mod state;
@@ -40,6 +41,7 @@ pub fn run() {
             commands::is_window_focused,
             commands::check_notifications_enabled,
             commands::send_p2p_signal,
+            commands::check_lan_connection,
             commands::send_message,
             commands::send_media,
             commands::edit_message,

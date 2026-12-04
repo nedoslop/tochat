@@ -6,6 +6,7 @@ use crate::sound::play_notification_chirp;
 use crate::state::{user_db_path, AppState, Me, WsSession};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +19,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::MaybeTlsStream;
 
 pub const NOTES_PEER: i64 = 0;
 
@@ -60,6 +62,17 @@ pub async fn connect(
         .await
         .map_err(|e| format!("ws connect failed: {e}"))?;
 
+    let lan_ip = match stream.get_ref() {
+        MaybeTlsStream::Plain(tcp) => {
+            tcp.local_addr()
+                .ok()
+                .and_then(|address| match address.ip().to_canonical() {
+                    IpAddr::V4(ip) if ip.is_private() => Some(ip),
+                    _ => None,
+                })
+        }
+        _ => None,
+    };
     let (mut sink, mut source) = stream.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ClientMsg>();
     let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -127,7 +140,7 @@ pub async fn connect(
                 Message::Text(t) => {
                     if let Ok(sm) = serde_json::from_str::<ServerMsg>(&t) {
                         let is_close = matches!(sm, ServerMsg::Close { .. });
-                        handle_server_msg(&reader_state, sm, &reader_p2p_ready).await;
+                        handle_server_msg(&reader_state, sm, session_id, &reader_p2p_ready).await;
                         if is_close {
                             break;
                         }
@@ -163,6 +176,8 @@ pub async fn connect(
         id: session_id,
         tx,
         p2p_ready,
+        lan_ip,
+        lan_probe: None,
         reader,
         writer,
     });
@@ -212,7 +227,30 @@ fn to_ws_url(base: &str) -> Result<String, String> {
     }
 }
 
-async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, p2p_ready: &AtomicBool) {
+async fn cancel_lan_probe(
+    state: &AppState,
+    session_id: u64,
+    matches_peer: impl FnOnce(i64) -> bool,
+) {
+    let mut ws = state.ws.lock().await;
+    let Some(session) = ws.as_mut().filter(|session| session.id == session_id) else {
+        return;
+    };
+    if session
+        .lan_probe
+        .as_ref()
+        .is_some_and(|probe| matches_peer(probe.peer))
+    {
+        session.lan_probe = None;
+    }
+}
+
+async fn handle_server_msg(
+    state: &Arc<AppState>,
+    sm: ServerMsg,
+    session_id: u64,
+    p2p_ready: &AtomicBool,
+) {
     match sm {
         ServerMsg::AuthOk {
             user_id,
@@ -242,6 +280,18 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, p2p_ready: &Ato
             signal,
         } => {
             if p2p_ready.load(Ordering::Relaxed) {
+                let ws = state.ws.lock().await;
+                let Some(session) = ws.as_ref().filter(|session| session.id == session_id) else {
+                    return;
+                };
+                if let Some(probe) = session
+                    .lan_probe
+                    .as_ref()
+                    .filter(|probe| probe.peer == from)
+                {
+                    let _ = probe.signals.try_send((from_session, signal.clone()));
+                }
+                drop(ws);
                 let _ = state.app.emit(
                     "p2p-signal",
                     json!({ "from": from, "from_session": from_session, "signal": signal }),
@@ -345,12 +395,17 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, p2p_ready: &Ato
             let _ = state.app.emit("session-closed", json!(reason));
         }
         ServerMsg::ChatLeft { peer } => {
+            cancel_lan_probe(state, session_id, |id| id == peer).await;
             if let Ok(db) = state.active_db().await {
                 db.delete_peer(peer).await;
             }
             let _ = state.app.emit("chat-left", json!({ "peer": peer }));
         }
         ServerMsg::Blocked { users } => {
+            cancel_lan_probe(state, session_id, |id| {
+                users.iter().any(|user| user.id == id)
+            })
+            .await;
             let _ = state.app.emit("blocked", json!(users));
         }
         ServerMsg::Profile {

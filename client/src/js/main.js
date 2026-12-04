@@ -442,7 +442,25 @@ async function init() {
     const wasHidden = m.hidden;
     closeAllMenus();
     if (state.currentPeer === null) return;
+    document.getElementById("check-lan-btn").hidden =
+      state.currentPeer === NOTES_PEER || state.blocked.has(state.currentPeer);
     m.hidden = !wasHidden;
+  };
+  document.getElementById("check-lan-btn").onclick = async (ev) => {
+    closeAllMenus();
+    const peer = state.currentPeer;
+    if (peer === null || peer === NOTES_PEER || state.blocked.has(peer)) return;
+    const button = ev.currentTarget;
+    button.disabled = true;
+    toast("Ask the other person to run the LAN check too.");
+    try {
+      await invoke("check_lan_connection", { peer });
+      toast("Direct LAN connection confirmed.");
+    } catch (e) {
+      toast("LAN check: " + e);
+    } finally {
+      button.disabled = false;
+    }
   };
   document.getElementById("clear-chat-btn").onclick = () => {
     closeAllMenus();

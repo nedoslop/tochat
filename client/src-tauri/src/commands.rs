@@ -6,10 +6,11 @@ use serde::Serialize;
 use serde_json::json;
 use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::crypto::{validate_secret, EncryptionConfig, EncryptionMethod};
 use crate::db::LocalMsg;
+use crate::p2p::{check_lan, LanProbe};
 use crate::protocol::{ClientMsg, MessageKind, P2pSignal, UserStatus};
 use crate::state::{read_theme, theme_path, user_db_path, AppState};
 use crate::util::{decode_data_url, decode_payload_bytes, now_ms, random_id};
@@ -123,6 +124,45 @@ pub async fn send_p2p_signal(
         .tx
         .send(ClientMsg::P2pSignal { to, signal })
         .map_err(|_| "connection closed".to_string())
+}
+
+#[tauri::command]
+pub async fn check_lan_connection(
+    peer: i64,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let me = state.me.read().await;
+    if peer <= 0
+        || !me
+            .as_ref()
+            .is_some_and(|user| user.id > 0 && user.id != peer)
+    {
+        return Err("Select a chat with another user".into());
+    }
+    drop(me);
+
+    let (ip, outbound, incoming) = {
+        let mut ws = state.ws.lock().await;
+        let session = ws.as_mut().ok_or_else(|| "Not connected".to_string())?;
+        if !session.p2p_ready.load(Ordering::Relaxed) {
+            return Err("P2P is not available on this connection".into());
+        }
+        let ip = session.lan_ip.ok_or_else(|| {
+            "No private IPv4 address on this connection. Use the server's LAN address.".to_string()
+        })?;
+        if session
+            .lan_probe
+            .as_ref()
+            .is_some_and(|probe| !probe.signals.is_closed())
+        {
+            return Err("A LAN check is already running".into());
+        }
+        let (signals, incoming) = mpsc::channel(8);
+        session.lan_probe = Some(LanProbe { peer, signals });
+        (ip, session.tx.clone(), incoming)
+    };
+
+    check_lan(ip, peer, outbound, incoming).await
 }
 
 fn kind_from_str(s: &str) -> MessageKind {
