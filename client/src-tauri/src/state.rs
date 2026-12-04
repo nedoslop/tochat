@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
@@ -71,7 +71,8 @@ pub struct WsSession {
     pub id: u64,
     pub tx: mpsc::UnboundedSender<ClientMsg>,
     pub p2p_ready: Arc<AtomicBool>,
-    pub lan_ip: Option<Ipv4Addr>,
+    pub local_ipv4: Option<Ipv4Addr>,
+    pub stun_server: Option<SocketAddrV4>,
     pub lan_probe: Option<LanProbe>,
     pub reader: JoinHandle<()>,
     pub writer: JoinHandle<()>,

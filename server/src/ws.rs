@@ -111,6 +111,7 @@ async fn handle_socket(
         username: username.clone(),
         last_seen,
         p2p_version,
+        stun_server: p2p_version.and(state.stun_server),
     });
     let _was_empty = state.add_session(
         user_id,
@@ -462,7 +463,10 @@ async fn handle_p2p_signal(
     signal: P2pSignal,
     state: &AppState,
 ) {
-    if from == to || !signal.is_valid() {
+    if from == to
+        || !signal.is_valid()
+        || signal.stun_candidate.is_some() && state.stun_server.is_none()
+    {
         return;
     }
     let context = state.db.send_context(from, to).await;

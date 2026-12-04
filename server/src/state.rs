@@ -1,7 +1,7 @@
 use crate::db::Database;
 use crate::protocol::{ServerMsg, UserStatus};
 use dashmap::DashMap;
-use std::sync::Arc;
+use std::{net::SocketAddrV4, sync::Arc};
 use tokio::sync::mpsc;
 
 /// One active WebSocket session belonging to a logged-in user.
@@ -16,6 +16,7 @@ pub struct OnlineSession {
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
+    pub stun_server: Option<SocketAddrV4>,
     /// Per-user list of active sessions (multi-device).
     pub online: Arc<DashMap<i64, Vec<OnlineSession>>>,
     /// Last known status per user; survives reconnects, cleared on restart.

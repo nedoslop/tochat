@@ -442,30 +442,37 @@ async function init() {
     const wasHidden = m.hidden;
     closeAllMenus();
     if (state.currentPeer === null) return;
-    const hideLanCheck = state.currentPeer === NOTES_PEER || state.blocked.has(state.currentPeer);
-    document.getElementById("check-lan-btn").hidden = hideLanCheck;
-    document.getElementById("check-encrypted-lan-btn").hidden = hideLanCheck;
+    const hideP2pChecks = state.currentPeer === NOTES_PEER || state.blocked.has(state.currentPeer);
+    document.getElementById("check-lan-btn").hidden = hideP2pChecks;
+    document.getElementById("check-encrypted-lan-btn").hidden = hideP2pChecks;
+    document.getElementById("check-internet-p2p-btn").hidden = hideP2pChecks;
     m.hidden = !wasHidden;
   };
-  const checkLan = async (ev) => {
+  const checkP2p = async (ev) => {
     closeAllMenus();
     const peer = state.currentPeer;
     if (peer === null || peer === NOTES_PEER || state.blocked.has(peer)) return;
     const button = ev.currentTarget;
-    const secure = button.id === "check-encrypted-lan-btn";
+    const secure = button.id !== "check-lan-btn";
+    const internet = button.id === "check-internet-p2p-btn";
     button.disabled = true;
-    toast("Ask the other person to run the same LAN check.");
+    toast("Ask the other person to run the same connection check.");
     try {
-      await invoke("check_lan_connection", { peer, secure });
-      toast(secure ? "Encrypted LAN connection confirmed." : "Direct LAN connection confirmed.");
+      await invoke("check_lan_connection", { peer, secure, internet });
+      if (internet) {
+        toast("Direct P2P over Internet confirmed.");
+      } else {
+        toast(secure ? "Encrypted LAN connection confirmed." : "Direct LAN connection confirmed.");
+      }
     } catch (e) {
-      toast("LAN check: " + e);
+      toast("Connection check: " + e);
     } finally {
       button.disabled = false;
     }
   };
-  document.getElementById("check-lan-btn").onclick = checkLan;
-  document.getElementById("check-encrypted-lan-btn").onclick = checkLan;
+  document.getElementById("check-lan-btn").onclick = checkP2p;
+  document.getElementById("check-encrypted-lan-btn").onclick = checkP2p;
+  document.getElementById("check-internet-p2p-btn").onclick = checkP2p;
   document.getElementById("clear-chat-btn").onclick = () => {
     closeAllMenus();
     clearChat();

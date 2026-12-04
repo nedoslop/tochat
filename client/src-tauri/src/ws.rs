@@ -62,12 +62,12 @@ pub async fn connect(
         .await
         .map_err(|e| format!("ws connect failed: {e}"))?;
 
-    let lan_ip = match stream.get_ref() {
+    let local_ipv4 = match stream.get_ref() {
         MaybeTlsStream::Plain(tcp) => {
             tcp.local_addr()
                 .ok()
                 .and_then(|address| match address.ip().to_canonical() {
-                    IpAddr::V4(ip) if ip.is_private() => Some(ip),
+                    IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
                     _ => None,
                 })
         }
@@ -176,7 +176,8 @@ pub async fn connect(
         id: session_id,
         tx,
         p2p_ready,
-        lan_ip,
+        local_ipv4,
+        stun_server: None,
         lan_probe: None,
         reader,
         writer,
@@ -251,8 +252,16 @@ async fn handle_server_msg(
             username,
             last_seen,
             p2p_version,
+            stun_server,
         } => {
             let p2p_version = p2p_version.filter(|&version| version == P2P_VERSION);
+            {
+                let mut ws = state.ws.lock().await;
+                let Some(session) = ws.as_mut().filter(|session| session.id == session_id) else {
+                    return;
+                };
+                session.stun_server = p2p_version.and(stun_server);
+            }
             p2p_ready.store(p2p_version.is_some(), Ordering::Relaxed);
             *state.me.write().await = Some(Me {
                 id: user_id,

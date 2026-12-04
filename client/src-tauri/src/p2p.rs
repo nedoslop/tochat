@@ -1,6 +1,8 @@
 mod secure;
+mod stun;
 
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::time::Duration;
 
@@ -29,17 +31,30 @@ pub struct LanProbe {
     pub signals: mpsc::Sender<(u64, P2pSignal)>,
 }
 
-pub async fn check_lan(
+pub async fn check_connection(
     local_ip: Ipv4Addr,
     peer: i64,
     protection: Option<SecureLanProbe>,
+    stun_server: Option<SocketAddrV4>,
     ws: mpsc::UnboundedSender<ClientMsg>,
     mut signals: mpsc::Receiver<(u64, P2pSignal)>,
 ) -> Result<(), String> {
+    if stun_server.is_some() && protection.is_none() {
+        return Err("Internet P2P checks require a chat pre-shared key".into());
+    }
     let socket = UdpSocket::bind(SocketAddrV4::new(local_ip, 0))
         .await
-        .map_err(|error| format!("Could not open a LAN socket: {error}"))?;
+        .map_err(|error| format!("Could not open a P2P socket: {error}"))?;
     let local_address = socket.local_addr().map_err(|error| error.to_string())?;
+    let stun_candidate = match stun_server {
+        Some(server) => Some(stun::discover(&socket, server).await?),
+        None => None,
+    };
+    let candidates = if stun_candidate.is_some() {
+        Vec::new()
+    } else {
+        vec![local_address]
+    };
     let nonce = random_nonce()?;
     // The challenge stays off the signaling channel and must come back via UDP.
     let challenge = random_nonce()?;
@@ -47,8 +62,9 @@ pub async fn check_lan(
 
     let offer = P2pSignal {
         attempt_id: hex::encode(nonce),
-        candidates: vec![local_address],
+        candidates: candidates.clone(),
         secure,
+        stun_candidate,
         reply_to: None,
     };
     ws.send(ClientMsg::P2pSignal {
@@ -72,6 +88,9 @@ pub async fn check_lan(
                 if confirmed {
                     return Ok(());
                 }
+                if stun_candidate.is_some() {
+                    return Err("No direct Internet P2P reply. Run the same check on both devices.".into());
+                }
                 if protection.is_some() {
                     return Err("No authenticated LAN reply. Run the encrypted check on both devices with the same pre-shared key.".into());
                 }
@@ -90,26 +109,37 @@ pub async fn check_lan(
                 {
                     continue;
                 }
-                let added = add_routes(&mut routes, signal.candidates, remote_nonce);
+                let added = match (stun_candidate, signal.stun_candidate) {
+                    (None, None) => add_routes(&mut routes, signal.candidates, remote_nonce),
+                    (Some(local), Some(remote)) if remote != local && routes.len() < MAX_ROUTES
+                        && stun::is_public_candidate(remote) => routes.insert((remote.into(), remote_nonce)),
+                    _ => false,
+                };
                 if added && signal.reply_to.is_none() {
                     let reply = P2pSignal {
                         attempt_id: signal.attempt_id,
-                        candidates: vec![local_address],
+                        candidates: candidates.clone(),
                         secure,
+                        stun_candidate,
                         reply_to: Some(from_session),
                     };
                     ws.send(ClientMsg::P2pSignal { to: peer, signal: reply })
                         .map_err(|_| "Server connection closed".to_string())?;
                 }
             }
-            _ = interval.tick() => {
+            _ = interval.tick(), if !confirmed => {
                 for &(address, nonce) in &routes {
                     let frame = encode_probe(protection.as_ref(), PROBE, nonce, challenge)?;
                     let _ = socket.send_to(&frame, address).await;
                 }
             }
             result = socket.recv_from(&mut buffer) => {
-                let (size, address) = result.map_err(|error| format!("LAN socket error: {error}"))?;
+                let (size, address) = match result {
+                    Ok(packet) => packet,
+                    // A candidate can vanish while other candidate routes are still usable.
+                    Err(error) if matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused) => continue,
+                    Err(error) => return Err(format!("P2P socket error: {error}")),
+                };
                 if !routes.iter().any(|(candidate, _)| *candidate == address) {
                     continue;
                 }

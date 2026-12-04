@@ -5,7 +5,7 @@ mod state;
 mod util;
 mod ws;
 
-use std::sync::Arc;
+use std::{net::SocketAddrV4, sync::Arc};
 
 use axum::{
     routing::{get, post},
@@ -40,11 +40,18 @@ struct Args {
     /// Path to the SQLite database file.
     #[arg(long, env = "CHAT_DB", default_value = "chat.db")]
     db: String,
+
+    /// IPv4 address and UDP port of a STUN service reachable by clients.
+    #[arg(long, env = "CHAT_STUN_SERVER")]
+    stun_server: Option<SocketAddrV4>,
 }
 
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
+    if args.stun_server.is_some_and(|server| server.port() == 0) {
+        panic!("the STUN server must have a non-zero UDP port");
+    }
 
     let db = Database::open(&args.db).expect("failed to open database");
     let state = AppState {
@@ -52,6 +59,7 @@ async fn main() {
         online: Arc::new(DashMap::new()),
         user_status: Arc::new(DashMap::new()),
         pulls: Arc::new(DashMap::new()),
+        stun_server: args.stun_server,
     };
 
     let app = Router::new()

@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::crypto::{decode_psk, validate_secret, EncryptionConfig, EncryptionMethod};
 use crate::db::LocalMsg;
-use crate::p2p::{check_lan, LanProbe, SecureLanProbe};
+use crate::p2p::{check_connection, LanProbe, SecureLanProbe};
 use crate::protocol::{ClientMsg, MessageKind, P2pSignal, UserStatus};
 use crate::state::{read_theme, theme_path, user_db_path, AppState};
 use crate::util::{decode_data_url, decode_payload_bytes, now_ms, random_id};
@@ -130,6 +130,7 @@ pub async fn send_p2p_signal(
 pub async fn check_lan_connection(
     peer: i64,
     secure: Option<bool>,
+    internet: Option<bool>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
     let local_id = state
@@ -142,8 +143,9 @@ pub async fn check_lan_connection(
     if peer <= 0 || local_id <= 0 || local_id == peer {
         return Err("Select a chat with another user".into());
     }
+    let internet = internet.unwrap_or(false);
     let encryption = state.encryption.read().await;
-    let protection = if secure.unwrap_or(false) {
+    let protection = if internet || secure.unwrap_or(false) {
         let config = encryption.get_config(peer);
         let key = config
             .secret
@@ -158,15 +160,32 @@ pub async fn check_lan_connection(
         None
     };
 
-    let (ip, outbound, incoming) = {
+    let (ip, stun_server, outbound, incoming) = {
         let mut ws = state.ws.lock().await;
         let session = ws.as_mut().ok_or_else(|| "Not connected".to_string())?;
         if !session.p2p_ready.load(Ordering::Relaxed) {
             return Err("P2P is not available on this connection".into());
         }
-        let ip = session.lan_ip.ok_or_else(|| {
-            "No private IPv4 address on this connection. Use the server's LAN address.".to_string()
-        })?;
+        let stun_server = if internet {
+            Some(
+                session
+                    .stun_server
+                    .ok_or_else(|| "The server has not configured STUN".to_string())?,
+            )
+        } else {
+            None
+        };
+        let ip = session
+            .local_ipv4
+            .filter(|ip| internet || ip.is_private())
+            .ok_or_else(|| {
+                if internet {
+                    "Connect to the server over IPv4 to check Internet P2P".to_string()
+                } else {
+                    "No private IPv4 address on this connection. Use the server's LAN address."
+                        .to_string()
+                }
+            })?;
         if session
             .lan_probe
             .as_ref()
@@ -176,11 +195,11 @@ pub async fn check_lan_connection(
         }
         let (signals, incoming) = mpsc::channel(8);
         session.lan_probe = Some(LanProbe { peer, signals });
-        (ip, session.tx.clone(), incoming)
+        (ip, stun_server, session.tx.clone(), incoming)
     };
     drop(encryption);
 
-    check_lan(ip, peer, protection, outbound, incoming).await
+    check_connection(ip, peer, protection, stun_server, outbound, incoming).await
 }
 
 fn kind_from_str(s: &str) -> MessageKind {

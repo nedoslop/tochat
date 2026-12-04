@@ -1,4 +1,4 @@
-use std::net::SocketAddr;
+use std::net::{SocketAddr, SocketAddrV4};
 
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +11,8 @@ pub struct P2pSignal {
     pub candidates: Vec<SocketAddr>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secure: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stun_candidate: Option<SocketAddrV4>,
     /// Omitted for an offer. An answer targets the session that sent the offer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<u64>,
@@ -171,6 +173,7 @@ pub enum ServerMsg {
         username: String,
         last_seen: i64,
         p2p_version: Option<u16>,
+        stun_server: Option<SocketAddrV4>,
     },
     P2pSignal {
         from: i64,

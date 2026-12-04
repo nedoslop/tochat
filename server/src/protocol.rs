@@ -1,4 +1,4 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -12,6 +12,8 @@ pub struct P2pSignal {
     pub candidates: Vec<SocketAddr>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secure: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stun_candidate: Option<SocketAddrV4>,
     /// Omitted for an offer. An answer targets the session that sent the offer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<u64>,
@@ -21,15 +23,56 @@ impl P2pSignal {
     pub fn is_valid(&self) -> bool {
         self.attempt_id.len() == 32
             && self.attempt_id.bytes().all(|byte| byte.is_ascii_hexdigit())
-            && (1..=8).contains(&self.candidates.len())
             && self.reply_to != Some(0)
-            && self.candidates.iter().all(|address| {
-                let ip = address.ip().to_canonical();
-                address.port() != 0
-                    && !ip.is_unspecified()
-                    && !ip.is_multicast()
-                    && ip != IpAddr::V4(Ipv4Addr::BROADCAST)
-            })
+            && match self.stun_candidate {
+                Some(address) => {
+                    self.secure == Some(true)
+                        && self.candidates.is_empty()
+                        && usable_candidate(address.into())
+                }
+                None => {
+                    (1..=8).contains(&self.candidates.len())
+                        && self
+                            .candidates
+                            .iter()
+                            .all(|address| usable_candidate(*address))
+                }
+            }
+    }
+}
+
+fn usable_candidate(address: SocketAddr) -> bool {
+    let ip = address.ip().to_canonical();
+    address.port() != 0
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && ip != IpAddr::V4(Ipv4Addr::BROADCAST)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stun_candidate_requires_a_secure_signal() {
+        let mut signal: P2pSignal = serde_json::from_value(serde_json::json!({
+            "attempt_id": "0123456789abcdef0123456789abcdef",
+            "candidates": [],
+            "stun_candidate": "93.184.216.34:49152",
+        }))
+        .unwrap();
+        assert!(!signal.is_valid());
+        signal.secure = Some(true);
+        assert!(signal.is_valid());
+        signal.stun_candidate = Some("93.184.216.34:0".parse().unwrap());
+        assert!(!signal.is_valid());
+        signal.stun_candidate = None;
+        signal.candidates.push("192.168.1.10:5000".parse().unwrap());
+        assert!(signal.is_valid());
+        assert!(serde_json::to_value(signal)
+            .unwrap()
+            .get("stun_candidate")
+            .is_none());
     }
 }
 
@@ -167,6 +210,8 @@ pub enum ServerMsg {
         last_seen: i64,
         #[serde(skip_serializing_if = "Option::is_none")]
         p2p_version: Option<u16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stun_server: Option<SocketAddrV4>,
     },
     P2pSignal {
         from: i64,
