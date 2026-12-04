@@ -1,5 +1,5 @@
 use crate::protocol::{
-    ClientMsg, HistoryResponseMsg, MessageKind, PeerInfo, ServerMsg, P2P_VERSION,
+    ClientMsg, HistoryResponseMsg, MessageKind, P2pSignal, PeerInfo, ServerMsg, P2P_VERSION,
     P2P_VERSION_HEADER,
 };
 use crate::state::{AppState, OnlineSession};
@@ -28,6 +28,7 @@ static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// parts client-side; this ceiling just needs to fit the largest single
 /// message with headroom.
 const MAX_WS_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_P2P_SIGNAL_BYTES: usize = 1024;
 
 /// Cheap type peek so `history_response` frames can be routed to the raw
 /// parser without deserializing the (potentially huge) message bodies via
@@ -104,22 +105,24 @@ async fn handle_socket(
 
     // Inherit the last known status for this user ("was Busy, reopened app").
     let initial_status = state.status_of(user_id);
-    let _was_empty = state.add_session(
-        user_id,
-        OnlineSession {
-            tx: tx.clone(),
-            session_id,
-            status: initial_status,
-        },
-    );
-
-    // --- Initial handshake -------------------------------------------------
+    // Queue authentication before other sessions can send to this socket.
     let _ = tx.send(ServerMsg::AuthOk {
         user_id,
         username: username.clone(),
         last_seen,
         p2p_version,
     });
+    let _was_empty = state.add_session(
+        user_id,
+        OnlineSession {
+            tx: tx.clone(),
+            session_id,
+            status: initial_status,
+            p2p_version,
+        },
+    );
+
+    // --- Initial handshake -------------------------------------------------
     let _ = tx.send(ServerMsg::StatusUpdate {
         user_id,
         status: initial_status,
@@ -250,11 +253,14 @@ async fn handle_socket(
                         }
                         continue;
                     }
+                    if kind == "p2p_signal" && t.len() > MAX_P2P_SIGNAL_BYTES {
+                        continue;
+                    }
                     let cm: ClientMsg = match serde_json::from_str(&t) {
                         Ok(c) => c,
                         Err(_) => continue,
                     };
-                    handle_client(cm, user_id, session_id, &state2, &tx2).await;
+                    handle_client(cm, user_id, session_id, p2p_version, &state2, &tx2).await;
                 }
                 Message::Ping(payload) => {
                     let _ = pong_tx.send(payload);
@@ -294,10 +300,16 @@ async fn handle_client(
     cm: ClientMsg,
     me_id: i64,
     session_id: u64,
+    p2p_version: Option<u16>,
     state: &AppState,
     tx: &mpsc::UnboundedSender<ServerMsg>,
 ) {
     match cm {
+        ClientMsg::P2pSignal { to, signal } => {
+            if let Some(version) = p2p_version {
+                handle_p2p_signal(me_id, session_id, to, version, signal, state).await;
+            }
+        }
         ClientMsg::Send {
             to,
             id,
@@ -440,6 +452,33 @@ async fn handle_client(
             }
         }
     }
+}
+
+async fn handle_p2p_signal(
+    from: i64,
+    from_session: u64,
+    to: i64,
+    version: u16,
+    signal: P2pSignal,
+    state: &AppState,
+) {
+    if from == to || !signal.is_valid() {
+        return;
+    }
+    let context = state.db.send_context(from, to).await;
+    if !context.exists || context.blocked || !matches!(context.relationship, Some((_, true))) {
+        return;
+    }
+    state.send_p2p_signal(
+        to,
+        signal.reply_to,
+        version,
+        ServerMsg::P2pSignal {
+            from,
+            from_session,
+            signal,
+        },
+    );
 }
 
 /// Broadcast PeerOnline to both sides of a peer pair.

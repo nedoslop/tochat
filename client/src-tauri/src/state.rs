@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 
 use tauri::AppHandle;
@@ -68,6 +68,7 @@ impl Default for EncryptionMap {
 pub struct WsSession {
     pub id: u64,
     pub tx: mpsc::UnboundedSender<ClientMsg>,
+    pub p2p_ready: Arc<AtomicBool>,
     pub reader: JoinHandle<()>,
     pub writer: JoinHandle<()>,
 }

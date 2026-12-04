@@ -1,7 +1,18 @@
+use std::net::SocketAddr;
+
 use serde::{Deserialize, Serialize};
 
 pub const P2P_VERSION_HEADER: &str = "x-tochat-p2p-version";
 pub const P2P_VERSION: u16 = 1;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct P2pSignal {
+    pub attempt_id: String,
+    pub candidates: Vec<SocketAddr>,
+    /// Omitted for an offer. An answer targets the session that sent the offer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<u64>,
+}
 
 /// Serde default for flags that must be `true` when absent (older peers).
 fn default_true() -> bool {
@@ -67,6 +78,10 @@ pub struct PeerInfo {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    P2pSignal {
+        to: i64,
+        signal: P2pSignal,
+    },
     Send {
         to: i64,
         id: String,
@@ -154,6 +169,11 @@ pub enum ServerMsg {
         username: String,
         last_seen: i64,
         p2p_version: Option<u16>,
+    },
+    P2pSignal {
+        from: i64,
+        from_session: u64,
+        signal: P2pSignal,
     },
     Peers {
         peers: Vec<PeerInfo>,

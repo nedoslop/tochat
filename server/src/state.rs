@@ -10,6 +10,7 @@ pub struct OnlineSession {
     pub tx: mpsc::UnboundedSender<ServerMsg>,
     pub session_id: u64,
     pub status: UserStatus,
+    pub p2p_version: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -44,6 +45,24 @@ impl AppState {
             .get(&user_id)
             .map(|v| *v)
             .unwrap_or(UserStatus::Online)
+    }
+
+    pub fn send_p2p_signal(
+        &self,
+        user_id: i64,
+        target_session: Option<u64>,
+        version: u16,
+        msg: ServerMsg,
+    ) {
+        let Some(sessions) = self.online.get(&user_id) else {
+            return;
+        };
+        for session in sessions.iter().filter(|session| {
+            session.p2p_version == Some(version)
+                && target_session.is_none_or(|id| id == session.session_id)
+        }) {
+            let _ = session.tx.send(msg.clone());
+        }
     }
 
     /// Send `msg` to every session of `user_id`. Returns # of sessions reached.

@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +10,7 @@ use tokio::sync::oneshot;
 
 use crate::crypto::{validate_secret, EncryptionConfig, EncryptionMethod};
 use crate::db::LocalMsg;
-use crate::protocol::{ClientMsg, MessageKind, UserStatus};
+use crate::protocol::{ClientMsg, MessageKind, P2pSignal, UserStatus};
 use crate::state::{read_theme, theme_path, user_db_path, AppState};
 use crate::util::{decode_data_url, decode_payload_bytes, now_ms, random_id};
 use crate::ws;
@@ -106,6 +107,23 @@ pub async fn resolve_user(
 }
 
 // ---------- messaging ----------
+
+#[tauri::command]
+pub async fn send_p2p_signal(
+    to: i64,
+    signal: P2pSignal,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let ws = state.ws.lock().await;
+    let session = ws.as_ref().ok_or_else(|| "not connected".to_string())?;
+    if !session.p2p_ready.load(Ordering::Relaxed) {
+        return Err("P2P is not available on this connection".into());
+    }
+    session
+        .tx
+        .send(ClientMsg::P2pSignal { to, signal })
+        .map_err(|_| "connection closed".to_string())
+}
 
 fn kind_from_str(s: &str) -> MessageKind {
     match s {

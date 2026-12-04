@@ -6,6 +6,7 @@ use crate::sound::play_notification_chirp;
 use crate::state::{user_db_path, AppState, Me, WsSession};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(not(target_os = "android"))]
@@ -113,6 +114,9 @@ pub async fn connect(
 
     let reader_state = state.clone();
     let reader_username = username.clone();
+    let p2p_ready = Arc::new(AtomicBool::new(false));
+    let reader_p2p_ready = p2p_ready.clone();
+    let mut ws = state.ws.lock().await;
     let reader = tokio::spawn(async move {
         while let Some(msg) = source.next().await {
             let msg = match msg {
@@ -123,7 +127,7 @@ pub async fn connect(
                 Message::Text(t) => {
                     if let Ok(sm) = serde_json::from_str::<ServerMsg>(&t) {
                         let is_close = matches!(sm, ServerMsg::Close { .. });
-                        handle_server_msg(&reader_state, sm).await;
+                        handle_server_msg(&reader_state, sm, &reader_p2p_ready).await;
                         if is_close {
                             break;
                         }
@@ -155,9 +159,10 @@ pub async fn connect(
         }
     });
 
-    *state.ws.lock().await = Some(WsSession {
+    *ws = Some(WsSession {
         id: session_id,
         tx,
+        p2p_ready,
         reader,
         writer,
     });
@@ -207,7 +212,7 @@ fn to_ws_url(base: &str) -> Result<String, String> {
     }
 }
 
-async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg) {
+async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, p2p_ready: &AtomicBool) {
     match sm {
         ServerMsg::AuthOk {
             user_id,
@@ -215,6 +220,8 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg) {
             last_seen,
             p2p_version,
         } => {
+            let p2p_version = p2p_version.filter(|&version| version == P2P_VERSION);
+            p2p_ready.store(p2p_version.is_some(), Ordering::Relaxed);
             *state.me.write().await = Some(Me {
                 id: user_id,
                 username: username.clone(),
@@ -225,9 +232,21 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg) {
                     "user_id": user_id,
                     "username": username,
                     "last_seen": last_seen,
-                    "p2p_version": p2p_version.filter(|&version| version == P2P_VERSION),
+                    "p2p_version": p2p_version,
                 }),
             );
+        }
+        ServerMsg::P2pSignal {
+            from,
+            from_session,
+            signal,
+        } => {
+            if p2p_ready.load(Ordering::Relaxed) {
+                let _ = state.app.emit(
+                    "p2p-signal",
+                    json!({ "from": from, "from_session": from_session, "signal": signal }),
+                );
+            }
         }
         ServerMsg::Peers { peers } => {
             let _ = state.app.emit("peers", json!(peers));

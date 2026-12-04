@@ -1,8 +1,35 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 pub const P2P_VERSION_HEADER: &str = "x-tochat-p2p-version";
 pub const P2P_VERSION: u16 = 1;
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct P2pSignal {
+    pub attempt_id: String,
+    pub candidates: Vec<SocketAddr>,
+    /// Omitted for an offer. An answer targets the session that sent the offer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<u64>,
+}
+
+impl P2pSignal {
+    pub fn is_valid(&self) -> bool {
+        self.attempt_id.len() == 32
+            && self.attempt_id.bytes().all(|byte| byte.is_ascii_hexdigit())
+            && (1..=8).contains(&self.candidates.len())
+            && self.reply_to != Some(0)
+            && self.candidates.iter().all(|address| {
+                let ip = address.ip().to_canonical();
+                address.port() != 0
+                    && !ip.is_unspecified()
+                    && !ip.is_multicast()
+                    && ip != IpAddr::V4(Ipv4Addr::BROADCAST)
+            })
+    }
+}
 
 /// Serde default for flags that must be `true` when absent (older peers).
 fn default_true() -> bool {
@@ -39,6 +66,10 @@ pub struct PeerInfo {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMsg {
+    P2pSignal {
+        to: i64,
+        signal: P2pSignal,
+    },
     Send {
         to: i64,
         id: String,
@@ -134,6 +165,11 @@ pub enum ServerMsg {
         last_seen: i64,
         #[serde(skip_serializing_if = "Option::is_none")]
         p2p_version: Option<u16>,
+    },
+    P2pSignal {
+        from: i64,
+        from_session: u64,
+        signal: P2pSignal,
     },
     Peers {
         peers: Vec<PeerInfo>,

@@ -39,6 +39,7 @@ pub fn run() {
             commands::disconnect,
             commands::is_window_focused,
             commands::check_notifications_enabled,
+            commands::send_p2p_signal,
             commands::send_message,
             commands::send_media,
             commands::edit_message,

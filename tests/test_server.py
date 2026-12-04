@@ -169,6 +169,87 @@ async def test_ws_p2p_version(offered_version):
 
 
 @pytest.mark.asyncio
+async def test_p2p_signals_follow_chat_permissions_and_target_the_offering_session():
+    alice, bob = unique_user(), unique_user()
+    assert register(alice).status_code == 200
+    assert register(bob).status_code == 200
+
+    async with (
+        open_ws(alice, p2p_version="1") as alice_ws,
+        open_ws(alice, p2p_version="1") as alice_second_ws,
+        open_ws(bob, p2p_version="1") as bob_ws,
+        open_ws(bob) as bob_legacy_ws,
+    ):
+        alice_id = (await drain_handshake(alice_ws))["user_id"]
+        bob_id = (await drain_handshake(bob_ws))["user_id"]
+        await drain_handshake(alice_second_ws)
+        await drain_handshake(bob_legacy_ws)
+
+        message = {"type": "send", "id": "m1", "ts": 1, "kind": "text", "payload": "hi"}
+        offer = {
+            "type": "p2p_signal",
+            "to": bob_id,
+            "from": bob_id,
+            "signal": {"attempt_id": uuid.uuid4().hex, "candidates": ["192.168.1.10:5000"]},
+        }
+        await alice_ws.send(json.dumps({**message, "to": bob_id}))
+        await alice_ws.send(json.dumps(offer))
+        await alice_ws.send(json.dumps({"type": "list_pending"}))
+        await recv_type(alice_ws, "pending_chats")
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(bob_ws, "p2p_signal", timeout=0.25)
+
+        await bob_ws.send(json.dumps({**message, "id": "m2", "to": alice_id}))
+        await recv_type(alice_ws, "message")
+        await alice_ws.send(json.dumps({
+            **offer,
+            "signal": {**offer["signal"], "candidates": ["0.0.0.0:5000"]},
+        }))
+        await alice_ws.send(json.dumps({
+            **offer,
+            "signal": {**offer["signal"], "attempt_id": uuid.uuid4().hex},
+            "padding": "x" * 1024,
+        }))
+        await alice_ws.send(json.dumps(offer))
+        relayed = await recv_type(bob_ws, "p2p_signal")
+        assert relayed["from"] == alice_id
+        assert relayed["signal"] == offer["signal"]
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(bob_legacy_ws, "p2p_signal", timeout=0.25)
+
+        answer = {
+            "type": "p2p_signal",
+            "to": alice_id,
+            "signal": {
+                "attempt_id": offer["signal"]["attempt_id"],
+                "candidates": ["192.168.1.11:5001"],
+                "reply_to": relayed["from_session"],
+            },
+        }
+        await bob_ws.send(json.dumps(answer))
+        relayed_answer = await recv_type(alice_ws, "p2p_signal")
+        assert relayed_answer["from"] == bob_id
+        assert relayed_answer["signal"] == answer["signal"]
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(alice_second_ws, "p2p_signal", timeout=0.25)
+
+        await bob_legacy_ws.send(json.dumps(answer))
+        await bob_legacy_ws.send(json.dumps({"type": "list_pending"}))
+        await recv_type(bob_legacy_ws, "pending_chats")
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(alice_ws, "p2p_signal", timeout=0.25)
+
+        await bob_ws.send(json.dumps({"type": "block_user", "user_id": alice_id}))
+        assert {"id": alice_id, "username": alice} in (await recv_type(bob_ws, "blocked"))["users"]
+        await alice_ws.send(json.dumps(offer))
+        await bob_ws.send(json.dumps(answer))
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(bob_ws, "p2p_signal", timeout=0.25)
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(alice_ws, "p2p_signal", timeout=0.25)
+
+
+@pytest.mark.asyncio
 async def test_first_message_is_pending_until_manually_pulled():
     u1, u2 = unique_user(), unique_user()
     register(u1, "pw")
