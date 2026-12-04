@@ -1,5 +1,7 @@
 use crate::db::{Database, MsgRow};
-use crate::protocol::{ClientMsg, ServerMsg, StoredMsg, UserStatus};
+use crate::protocol::{
+    ClientMsg, ServerMsg, StoredMsg, UserStatus, P2P_VERSION, P2P_VERSION_HEADER,
+};
 use crate::sound::play_notification_chirp;
 use crate::state::{user_db_path, AppState, Me, WsSession};
 use futures_util::{SinkExt, StreamExt};
@@ -12,6 +14,7 @@ use tauri::{Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -45,6 +48,8 @@ pub async fn connect(
             .parse()
             .map_err(|e| format!("bad auth header: {e}"))?,
     );
+    req.headers_mut()
+        .insert(P2P_VERSION_HEADER, HeaderValue::from(P2P_VERSION));
 
     let ws_config = WebSocketConfig::default()
         .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
@@ -208,6 +213,7 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg) {
             user_id,
             username,
             last_seen,
+            p2p_version,
         } => {
             *state.me.write().await = Some(Me {
                 id: user_id,
@@ -215,7 +221,12 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg) {
             });
             let _ = state.app.emit(
                 "auth-ok",
-                json!({ "user_id": user_id, "username": username, "last_seen": last_seen }),
+                json!({
+                    "user_id": user_id,
+                    "username": username,
+                    "last_seen": last_seen,
+                    "p2p_version": p2p_version.filter(|&version| version == P2P_VERSION),
+                }),
             );
         }
         ServerMsg::Peers { peers } => {

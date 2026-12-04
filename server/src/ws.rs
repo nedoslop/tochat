@@ -1,4 +1,7 @@
-use crate::protocol::{ClientMsg, HistoryResponseMsg, MessageKind, PeerInfo, ServerMsg};
+use crate::protocol::{
+    ClientMsg, HistoryResponseMsg, MessageKind, PeerInfo, ServerMsg, P2P_VERSION,
+    P2P_VERSION_HEADER,
+};
 use crate::state::{AppState, OnlineSession};
 use crate::util::{hash_password, now_ms};
 use axum::{
@@ -54,9 +57,16 @@ pub async fn ws_handler(
         return reject("invalid credentials");
     }
     let username = username.to_string();
+    let p2p_version = headers
+        .get(P2P_VERSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|&version| version == P2P_VERSION);
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, user_id, username, last_seen))
+        .on_upgrade(move |socket| {
+            handle_socket(socket, state, user_id, username, last_seen, p2p_version)
+        })
 }
 
 fn reject(msg: &str) -> axum::response::Response {
@@ -83,6 +93,7 @@ async fn handle_socket(
     user_id: i64,
     username: String,
     last_seen: i64,
+    p2p_version: Option<u16>,
 ) {
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
@@ -107,6 +118,7 @@ async fn handle_socket(
         user_id,
         username: username.clone(),
         last_seen,
+        p2p_version,
     });
     let _ = tx.send(ServerMsg::StatusUpdate {
         user_id,

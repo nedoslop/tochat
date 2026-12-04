@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
+pub const P2P_VERSION_HEADER: &str = "x-tochat-p2p-version";
+pub const P2P_VERSION: u16 = 1;
+
 /// Serde default for flags that must be `true` when absent (older peers).
 fn default_true() -> bool {
     true
@@ -129,6 +132,8 @@ pub enum ServerMsg {
         user_id: i64,
         username: String,
         last_seen: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        p2p_version: Option<u16>,
     },
     Peers {
         peers: Vec<PeerInfo>,

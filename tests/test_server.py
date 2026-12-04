@@ -60,8 +60,10 @@ def register(username: str, password: str = "password123") -> requests.Response:
     )
 
 
-def open_ws(username: str, password: str = "password123"):
+def open_ws(username: str, password: str = "password123", *, p2p_version: str | None = None):
     headers = {"Authorization": f"{username}:{password}"}
+    if p2p_version is not None:
+        headers["X-Tochat-P2P-Version"] = p2p_version
     # Support both websockets 13.x (extra_headers) and 14+ (additional_headers)
     sig = inspect.signature(websockets.connect)
     if "extra_headers" in sig.parameters:
@@ -149,6 +151,21 @@ async def test_ws_auth():
         auth = await drain_handshake(ws)
         assert auth["username"] == u
         assert isinstance(auth["user_id"], int)
+        assert "p2p_version" not in auth
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offered_version", ["1", "2", "invalid"])
+async def test_ws_p2p_version(offered_version):
+    username = unique_user()
+    assert register(username).status_code == 200
+
+    async with open_ws(username, p2p_version=offered_version) as ws:
+        auth = await drain_handshake(ws)
+        if offered_version == "1":
+            assert auth["p2p_version"] == 1
+        else:
+            assert "p2p_version" not in auth
 
 
 @pytest.mark.asyncio
