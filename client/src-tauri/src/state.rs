@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Arc;
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
@@ -120,6 +120,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(app: AppHandle, data_dir: PathBuf) -> Self {
         let audio = AudioManager::new(app.clone());
+        let direct_app = app.clone();
         Self {
             app,
             data_dir,
@@ -128,7 +129,9 @@ impl AppState {
             db: RwLock::new(None),
             me: RwLock::new(None),
             ws: Mutex::new(None),
-            direct_sessions: DirectSessions::default(),
+            direct_sessions: DirectSessions::new(move || {
+                let _ = direct_app.emit("direct-peers-changed", ());
+            }),
             encryption: RwLock::new(EncryptionMap::new()),
             my_status: RwLock::new(UserStatus::Online),
             ws_counter: AtomicU64::new(1),

@@ -14,7 +14,7 @@ use std::time::Duration;
 use tauri::UserAttentionType;
 use tauri::{Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
@@ -76,6 +76,7 @@ pub async fn connect(
     let (mut sink, mut source) = stream.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ClientMsg>();
     let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (writer_finished, mut writer_done) = oneshot::channel();
     let session_id = state
         .ws_counter
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -122,26 +123,30 @@ pub async fn connect(
                 else => break,
             }
         }
+        let _ = writer_finished.send(());
         let _ = sink.close().await;
     });
 
     let reader_state = state.clone();
-    let reader_username = username.clone();
     let p2p_ready = Arc::new(AtomicBool::new(false));
     let reader_p2p_ready = p2p_ready.clone();
     let mut ws = state.ws.lock().await;
     let reader = tokio::spawn(async move {
-        while let Some(msg) = source.next().await {
-            let msg = match msg {
-                Ok(m) => m,
-                Err(_) => break,
+        let mut closed_by_server = false;
+        loop {
+            let msg = tokio::select! {
+                biased;
+                msg = source.next() => msg,
+                _ = &mut writer_done => break,
             };
+            let Some(Ok(msg)) = msg else { break };
             match msg {
                 Message::Text(t) => {
                     if let Ok(sm) = serde_json::from_str::<ServerMsg>(&t) {
                         let is_close = matches!(sm, ServerMsg::Close { .. });
                         handle_server_msg(&reader_state, sm, session_id, &reader_p2p_ready).await;
                         if is_close {
+                            closed_by_server = true;
                             break;
                         }
                     }
@@ -154,21 +159,22 @@ pub async fn connect(
             }
         }
 
-        // Only announce the disconnect if THIS session was the active one
-        // (stale readers from prior sessions must not kick the UI to login).
-        let was_current = {
+        let lost = {
             let mut ws = reader_state.ws.lock().await;
-            if ws.as_ref().map(|s| s.id == session_id).unwrap_or(false) {
-                *ws = None;
-                true
+            if ws.as_ref().is_some_and(|session| session.id == session_id) {
+                ws.take()
             } else {
-                false
+                None
             }
         };
-        if was_current {
-            let _ = reader_state
-                .app
-                .emit("disconnected", json!(reader_username));
+        if let Some(lost) = lost {
+            lost.writer.abort();
+            drop(lost);
+            if !closed_by_server {
+                let _ = reader_state
+                    .app
+                    .emit("server-disconnected", json!({ "session_id": session_id }));
+            }
         }
     });
 
@@ -234,13 +240,14 @@ fn to_ws_url(base: &str) -> Result<String, String> {
     }
 }
 
-async fn close_p2p(state: &AppState, session_id: u64, matches_peer: impl Fn(i64) -> bool) {
+async fn close_p2p(state: &AppState, session_id: u64, matches_peer: impl Fn(i64) -> bool) -> bool {
     let mut ws = state.ws.lock().await;
     let Some(session) = ws.as_mut().filter(|session| session.id == session_id) else {
-        return;
+        return false;
     };
     session.cancel_lan_probe(&matches_peer);
     state.direct_sessions.close_matching(matches_peer).await;
+    true
 }
 
 async fn handle_server_msg(
@@ -258,13 +265,11 @@ async fn handle_server_msg(
             stun_server,
         } => {
             let p2p_version = p2p_version.filter(|&version| version == P2P_VERSION);
-            {
-                let mut ws = state.ws.lock().await;
-                let Some(session) = ws.as_mut().filter(|session| session.id == session_id) else {
-                    return;
-                };
-                session.stun_server = p2p_version.and(stun_server);
-            }
+            let mut ws = state.ws.lock().await;
+            let Some(session) = ws.as_mut().filter(|session| session.id == session_id) else {
+                return;
+            };
+            session.stun_server = p2p_version.and(stun_server);
             p2p_ready.store(p2p_version.is_some(), Ordering::Relaxed);
             *state.me.write().await = Some(Me {
                 id: user_id,
@@ -273,6 +278,7 @@ async fn handle_server_msg(
             let _ = state.app.emit(
                 "auth-ok",
                 json!({
+                    "session_id": session_id,
                     "user_id": user_id,
                     "username": username,
                     "last_seen": last_seen,
@@ -398,21 +404,30 @@ async fn handle_server_msg(
             let _ = state.app.emit("error", json!(msg));
         }
         ServerMsg::Close { reason } => {
-            close_p2p(state, session_id, |_| true).await;
-            let _ = state.app.emit("session-closed", json!(reason));
+            if close_p2p(state, session_id, |_| true).await {
+                let _ = state.app.emit(
+                    "session-closed",
+                    json!({ "session_id": session_id, "reason": reason }),
+                );
+            }
         }
         ServerMsg::ChatLeft { peer } => {
-            close_p2p(state, session_id, |id| id == peer).await;
+            if !close_p2p(state, session_id, |id| id == peer).await {
+                return;
+            }
             if let Ok(db) = state.active_db().await {
                 db.delete_peer(peer).await;
             }
             let _ = state.app.emit("chat-left", json!({ "peer": peer }));
         }
         ServerMsg::Blocked { users } => {
-            close_p2p(state, session_id, |id| {
+            if !close_p2p(state, session_id, |id| {
                 users.iter().any(|user| user.id == id)
             })
-            .await;
+            .await
+            {
+                return;
+            }
             let _ = state.app.emit("blocked", json!(users));
         }
         ServerMsg::Profile {

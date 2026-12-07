@@ -142,3 +142,25 @@ The recipient sees **Direct test text** with the text in the open chat.
 This development check uses KCP over the authenticated LAN socket. The data
 and KCP acknowledgments are encrypted with keys derived from the chat key.
 Test text appears in a toast and is omitted from chat history.
+
+## Keep chatting when the test server stops
+
+Start the local server from the LAN instructions and launch both clients
+with `cargo tauri dev`. Open the same chat with the same **Pre-shared key**.
+Run the encrypted LAN check on both clients and wait for `text=ready`.
+Send a message from each device and check for **Delivered directly.**
+
+Stop the test server with **Ctrl+C** in its own terminal. Both clients
+should stay signed in with the chat open and show **Direct LAN · server disconnected**.
+Send new text in both directions through the normal composer. The recipient
+should see each message once, and the sender should see **Delivered directly.**
+
+Choose **Log out** on one device. It should return to login. The other
+device should keep its local chat history and show **Server disconnected**
+when the direct session expires. Restarting the server and restoring its
+connection are covered by the next stage.
+
+## Release preparation
+
+Remove the temporary P2P logs before packaging the release, including the
+probe diagnostics and the per-message endpoint and fingerprint logs.

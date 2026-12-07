@@ -83,6 +83,23 @@ async function windowIsFocused() {
   }
 }
 
+let directPeerRefresh = 0;
+
+async function refreshOfflineDirectPeers() {
+  const sessionId = state.sessionId;
+  if (state.serverConnected || sessionId === null) return;
+  const request = ++directPeerRefresh;
+  try {
+    const peers = await invoke("direct_chat_peers");
+    if (state.serverConnected || state.sessionId !== sessionId || request !== directPeerRefresh) {
+      return;
+    }
+    state.directPeers = new Set(peers);
+    renderSidebar();
+    updateChatHeader();
+  } catch (_) {}
+}
+
 export async function setupEvents() {
   await listen("direct-test-text", ({ payload }) => {
     if (state.currentPeer === payload.peer && !state.blocked.has(payload.peer)) {
@@ -94,6 +111,9 @@ export async function setupEvents() {
   await listen("auth-ok", async (e) => {
     state.meId = e.payload.user_id;
     state.meName = e.payload.username;
+    state.sessionId = e.payload.session_id;
+    state.serverConnected = true;
+    state.directPeers.clear();
     applyMyProfile();
 
     try {
@@ -480,11 +500,13 @@ export async function setupEvents() {
   });
 
   await listen("session-closed", async (e) => {
-    const reason = String(e.payload || "");
+    const { session_id: sessionId, reason } = e.payload;
+    if (state.sessionId !== sessionId) return;
     if (reason === "account_deleted") {
       await showAlert("Your account has been deleted.", {
         title: "Account deleted",
       });
+      if (state.sessionId !== sessionId) return;
       try {
         await invoke("wipe_local_data");
       } catch (_) {}
@@ -499,21 +521,25 @@ export async function setupEvents() {
         title: "Session closed",
       });
     }
+    if (state.sessionId !== sessionId) return;
     try {
       await invoke("disconnect");
     } catch (_) {}
-    resetToLogin();
+    if (state.sessionId === sessionId) resetToLogin();
   });
 
-  await listen("disconnected", async (e) => {
-    const username = e.payload;
-    if (!state.meId) return;
-    if (username && state.meName && username !== state.meName) return;
-    try {
-      await invoke("disconnect");
-    } catch (_) {}
-    resetToLogin();
+  await listen("server-disconnected", ({ payload }) => {
+    if (state.sessionId !== payload.session_id) return;
+    state.serverConnected = false;
+    state.online.clear();
+    for (const peer of state.syncingPeers) clearSync(peer);
+    renderSidebar();
+    updateChatHeader();
+    toast("Server disconnected.");
+    void refreshOfflineDirectPeers();
   });
+
+  await listen("direct-peers-changed", () => void refreshOfflineDirectPeers());
 
   // Recover read-marking whenever the user returns to the window/tab.
   // These are the safety net for the one-shot focus check at sync time.

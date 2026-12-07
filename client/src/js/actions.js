@@ -262,11 +262,13 @@ export async function send() {
   const peer = state.currentPeer;
   if (peer === null || !Number.isInteger(peer) || peer < 0) return;
 
+  const sessionId = state.sessionId;
   const sendButton = document.getElementById("send-btn");
   sendingText = true;
   sendButton.disabled = true;
   try {
     const msg = await invoke("send_message", { to: peer, text });
+    if (state.sessionId !== sessionId) return;
     if (state.currentPeer === peer && input.value === text) {
       input.value = "";
       input.style.height = "auto";
@@ -286,7 +288,7 @@ export async function send() {
       }
     }
   } catch (e) {
-    toast("Send error: " + e);
+    if (state.sessionId === sessionId) toast("Send error: " + e);
   } finally {
     sendingText = false;
     sendButton.disabled = false;
@@ -593,6 +595,7 @@ function repaintSync(peer) {
  * has no cached presence for the initiator yet.
  */
 export async function autoPull(peer, { force = false } = {}) {
+  if (!state.serverConnected) return;
   peer = Number(peer);
   if (
     !Number.isInteger(peer) ||
@@ -631,6 +634,7 @@ export async function autoPull(peer, { force = false } = {}) {
   // Single fallback timer: if the peer never replies (went offline mid-
   // pull, dropped reply), release the flag so the next presence event can
   // retry. `history-received` / `peer-offline` clear it much sooner.
+  if (!state.serverConnected || !state.syncingPeers.has(peer)) return;
   const t = setTimeout(() => {
     delete state.syncTimers[peer];
     if (state.syncingPeers.delete(peer)) repaintSync(peer);

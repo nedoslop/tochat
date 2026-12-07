@@ -24,6 +24,9 @@ export const state = {
   // Logged-in user (id + username). Populated on auth-ok.
   meId: null,
   meName: null,
+  sessionId: null,
+  serverConnected: false,
+  directPeers: new Set(),
 
   // Current chat peer ID (number) or NOTES_PEER (0).
   currentPeer: null,
@@ -73,6 +76,9 @@ export const state = {
 export function resetState() {
   state.meId = null;
   state.meName = null;
+  state.sessionId = null;
+  state.serverConnected = false;
+  state.directPeers.clear();
   state.currentPeer = null;
   state.peers.clear();
   state.pending.clear();

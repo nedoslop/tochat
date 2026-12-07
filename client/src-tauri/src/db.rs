@@ -263,6 +263,16 @@ impl Database {
         }
     }
 
+    pub async fn discard_unsent_text(&self, peer: i64, message: &LocalMsg) {
+        let conn = self.conn.lock().await;
+        let _ = conn.execute(
+            "DELETE FROM messages
+             WHERE peer_id = ?1 AND id = ?2 AND direction = 'out' AND ts = ?3
+             AND edit_ts = ?3 AND kind = 'text' AND payload = ?4 AND read = 0",
+            params![peer, message.id, message.ts, message.payload],
+        );
+    }
+
     /// Batched upsert in ONE transaction. A 50-message history part used to
     /// be 50 separate commits (50 WAL fsync-ish round-trips under the lock).
     pub async fn upsert_many(&self, rows: &[MsgRow]) {

@@ -62,6 +62,11 @@ pub async fn disconnect(state: State<'_, Arc<AppState>>) -> Result<(), String> {
     ws::disconnect(&st).await
 }
 
+#[tauri::command]
+pub async fn direct_chat_peers(state: State<'_, Arc<AppState>>) -> Result<Vec<i64>, String> {
+    Ok(state.direct_sessions.ready_peers().await)
+}
+
 /// Returns true iff the main window is visible AND focused.
 #[tauri::command]
 pub fn is_window_focused(app: tauri::AppHandle) -> bool {
@@ -288,7 +293,7 @@ pub async fn send_message(
         let db = state.active_db().await?;
         if let Some(sender) = state.direct_sessions.message_sender(to).await {
             let message = LocalMsg::new_text(random_id(), now_ms(), "out", text);
-            db.store_direct_text(to, &message).await?;
+            let inserted = db.store_direct_text(to, &message).await?;
             let queued = sender
                 .queue_message(DirectMessage {
                     id: message.id.clone(),
@@ -306,7 +311,7 @@ pub async fn send_message(
                     DirectDelivery::Unconfirmed
                 })
             } else {
-                send_outgoing(
+                if let Err(error) = send_outgoing(
                     &state,
                     to,
                     &message.id,
@@ -316,7 +321,13 @@ pub async fn send_message(
                     &message.payload,
                     false,
                 )
-                .await?;
+                .await
+                {
+                    if inserted {
+                        db.discard_unsent_text(to, &message).await;
+                    }
+                    return Err(error);
+                }
                 None
             };
             // A read receipt can arrive on WebSocket while this call is
@@ -555,6 +566,13 @@ async fn send_outgoing(
     is_edit: bool,
 ) -> Result<(), String> {
     let db = state.active_db().await?;
+    let tx = {
+        let ws = state.ws.lock().await;
+        ws.as_ref()
+            .filter(|session| !session.tx.is_closed())
+            .map(|session| session.tx.clone())
+            .ok_or_else(|| "Server disconnected".to_string())?
+    };
     let wire_payload = state.encrypt_for_wire(to, plaintext).await?;
     db.upsert_message(
         to,
@@ -568,12 +586,6 @@ async fn send_outgoing(
         false,
     )
     .await;
-    let tx = {
-        let ws = state.ws.lock().await;
-        ws.as_ref()
-            .map(|s| s.tx.clone())
-            .ok_or_else(|| "not connected".to_string())?
-    };
     let msg = if is_edit {
         ClientMsg::Edit {
             to,

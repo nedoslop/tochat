@@ -47,6 +47,14 @@ fn log_message(stage: &str, from: SocketAddr, to: SocketAddr, hash: [u8; 32]) {
     );
 }
 
+type AvailabilityChanged = dyn Fn() + Send + Sync;
+
+fn set_ready(ready: &AtomicBool, value: bool, notify: &AvailabilityChanged) {
+    if ready.swap(value, Ordering::Relaxed) != value {
+        notify();
+    }
+}
+
 pub struct DirectTransport {
     socket: UdpSocket,
     address: SocketAddr,
@@ -84,7 +92,8 @@ impl DirectTransport {
         self,
         peer: i64,
         mut outgoing: mpsc::Receiver<SendText>,
-        ready: Arc<AtomicBool>,
+        ready: &AtomicBool,
+        availability_changed: &AvailabilityChanged,
         on_frame: impl Fn(TextFrame) -> F,
     ) -> &'static str
     where
@@ -171,7 +180,7 @@ impl DirectTransport {
                         }
                         Err(reason) => {
                             text = None;
-                            ready.store(false, Ordering::Relaxed);
+                            set_ready(ready, false, availability_changed);
                             receipts.clear();
                             eprintln!("[p2p direct] peer={peer} text=closed reason={reason}");
                         }
@@ -193,7 +202,7 @@ impl DirectTransport {
                             match channel.receive(&self.cipher.text, &buffer[..size], |frame| received.push(frame)) {
                                 Ok(reply) => {
                                     if !was_ready && channel.ready() {
-                                        ready.store(true, Ordering::Relaxed);
+                                        set_ready(ready, true, availability_changed);
                                         eprintln!("[p2p direct] peer={peer} text=ready");
                                     }
                                     if let Some(reply) = reply {
@@ -227,7 +236,7 @@ impl DirectTransport {
                                 }
                                 Err(reason) => {
                                     text = None;
-                                    ready.store(false, Ordering::Relaxed);
+                                    set_ready(ready, false, availability_changed);
                                     receipts.clear();
                                     eprintln!("[p2p direct] peer={peer} text=closed reason={reason}");
                                 }
@@ -267,9 +276,16 @@ impl DirectTransport {
     }
 }
 
-#[derive(Default)]
 pub struct DirectSessions {
     sessions: Arc<Mutex<HashMap<i64, Session>>>,
+    availability_changed: Arc<AvailabilityChanged>,
+}
+
+#[cfg(test)]
+impl Default for DirectSessions {
+    fn default() -> Self {
+        Self::new(|| {})
+    }
 }
 
 struct Session {
@@ -319,6 +335,13 @@ impl DirectSender {
 }
 
 impl DirectSessions {
+    pub fn new(availability_changed: impl Fn() + Send + Sync + 'static) -> Self {
+        Self {
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            availability_changed: Arc::new(availability_changed),
+        }
+    }
+
     pub async fn start<F>(
         &self,
         peer: i64,
@@ -332,10 +355,17 @@ impl DirectSessions {
         let (outgoing, receiver) = mpsc::channel(4);
         let ready = Arc::new(AtomicBool::new(false));
         let task_ready = ready.clone();
+        let availability_changed = self.availability_changed.clone();
         eprintln!("[p2p direct] peer={peer} session=connecting");
         let task = tokio::spawn(async move {
             let reason = transport
-                .maintain(peer, receiver, task_ready, on_frame)
+                .maintain(
+                    peer,
+                    receiver,
+                    &task_ready,
+                    &*availability_changed,
+                    on_frame,
+                )
                 .await;
             if let Some(registry) = registry.upgrade() {
                 let mut sessions = registry.lock().await;
@@ -344,22 +374,23 @@ impl DirectSessions {
                     .is_some_and(|session| session.task.id() == task::id())
                 {
                     sessions.remove(&peer);
+                    set_ready(&task_ready, false, &*availability_changed);
                     eprintln!("[p2p direct] peer={peer} session=closed reason={reason}");
                 }
             }
         });
-        if sessions
-            .insert(
-                peer,
-                Session {
-                    task,
-                    outgoing: DirectSender(outgoing),
-                    ready,
-                },
-            )
-            .is_some()
-        {
+        if let Some(old) = sessions.insert(
+            peer,
+            Session {
+                task,
+                outgoing: DirectSender(outgoing),
+                ready,
+            },
+        ) {
             eprintln!("[p2p direct] peer={peer} session=replaced");
+            if old.ready.load(Ordering::Relaxed) {
+                (self.availability_changed)();
+            }
         }
     }
 
@@ -370,6 +401,15 @@ impl DirectSessions {
             .get(&peer)
             .filter(|session| session.ready.load(Ordering::Relaxed))
             .map(|session| session.outgoing.clone())
+    }
+
+    pub async fn ready_peers(&self) -> Vec<i64> {
+        self.sessions
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(&peer, session)| session.ready.load(Ordering::Relaxed).then_some(peer))
+            .collect()
     }
 
     pub async fn send_test_text(&self, peer: i64, text: String) -> Result<(), String> {
@@ -392,13 +432,18 @@ impl DirectSessions {
     }
 
     pub async fn close_matching(&self, matches: impl Fn(i64) -> bool) {
-        self.sessions.lock().await.retain(|&peer, _| {
+        let mut removed_ready = false;
+        self.sessions.lock().await.retain(|&peer, session| {
             if !matches(peer) {
                 return true;
             }
+            removed_ready |= session.ready.load(Ordering::Relaxed);
             eprintln!("[p2p direct] peer={peer} session=closed reason=local");
             false
         });
+        if removed_ready {
+            (self.availability_changed)();
+        }
     }
 }
 
@@ -516,7 +561,10 @@ mod tests {
             }
         }
 
-        let alice = DirectSessions::default();
+        let (availability, mut alice_availability) = mpsc::unbounded_channel();
+        let alice = DirectSessions::new(move || {
+            let _ = availability.send(());
+        });
         let bob = DirectSessions::default();
         let alice_db = Database::open(Path::new(":memory:")).unwrap();
         let bob_db = Database::open(Path::new(":memory:")).unwrap();
@@ -537,6 +585,8 @@ mod tests {
         time::timeout(Duration::from_secs(8), async {
             let (alice_sender, bob_sender) =
                 tokio::join!(wait_for_sender(&alice, 20), wait_for_sender(&bob, 10));
+            assert_eq!(alice_availability.recv().await, Some(()));
+            assert_eq!(alice.ready_peers().await, vec![20]);
             let alice_message = DirectMessage {
                 id: random_id(),
                 ts: 100,
@@ -596,6 +646,11 @@ mod tests {
             repeated.await.unwrap();
             assert_eq!(bob_db.get_messages(10, None, None).await.len(), 2);
             assert!(from_alice.try_recv().is_err());
+
+            alice.close_matching(|peer| peer == 20).await;
+            assert_eq!(alice_availability.recv().await, Some(()));
+            assert!(alice.ready_peers().await.is_empty());
+            assert!(alice.message_sender(20).await.is_none());
         })
         .await
         .unwrap();

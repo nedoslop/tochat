@@ -107,8 +107,9 @@ export function renderSidebar() {
     for (const p of sorted) {
       const d = document.createElement("div");
       const isNotes = p === NOTES_PEER;
-      const isOnline = isNotes || state.online.has(p);
-      const status = isOnline ? state.peerStatus[p] || "online" : null;
+      const isOnline =
+        isNotes || (state.serverConnected ? state.online.has(p) : state.directPeers.has(p));
+      const status = isOnline && state.serverConnected ? state.peerStatus[p] : null;
       d.className =
         "peer" +
         (p === state.currentPeer ? " active" : "") +
@@ -204,11 +205,20 @@ export function updateChatHeader() {
     }
 
     if (isNotes) {
-      statusEl.textContent = "synced across your devices";
+      statusEl.textContent = state.serverConnected
+        ? "synced across your devices"
+        : "local notes · server disconnected";
       statusEl.classList.remove("online", "away", "busy");
     } else if (state.blocked.has(state.currentPeer)) {
       statusEl.textContent = "blocked";
       statusEl.classList.remove("online", "away", "busy");
+    } else if (!state.serverConnected) {
+      const direct = state.directPeers.has(state.currentPeer);
+      statusEl.textContent = direct
+        ? "Direct LAN · server disconnected"
+        : "Server disconnected";
+      statusEl.classList.remove("away", "busy");
+      statusEl.classList.toggle("online", direct);
     } else {
       const st = state.peerStatus[state.currentPeer];
       if (state.online.has(state.currentPeer)) {
