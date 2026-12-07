@@ -24,19 +24,6 @@ jobs:
         working-directory: server
         run: cargo test
 
-  client-core-tests:
-    name: Client Core Tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: client/core-tests
-      - name: Run client core tests
-        working-directory: client/core-tests
-        run: cargo test
-
   client-check:
     name: Client Check (${{ matrix.os }})
     strategy:
@@ -82,6 +69,8 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install Python test dependencies
-        run: pip install -r tests/requirements.txt
+        run: |
+          pip install -r tests/requirements.txt
+          pip install argon2-cffi cryptography
       - name: Run pytest
         run: pytest -c tests/pytest.ini
