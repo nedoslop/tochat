@@ -73,4 +73,6 @@ jobs:
           pip install -r tests/requirements.txt
           pip install argon2-cffi cryptography
       - name: Run pytest
+        env:
+          CHAT_PORT: "18080"
         run: pytest -c tests/pytest.ini

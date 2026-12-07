@@ -132,8 +132,13 @@ jobs:
             librsvg2-dev \
             libasound2-dev
 
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
       - name: Install tauri-cli
-        uses: taiki-e/install-action@cargo-tauri
+        run: cargo binstall -y tauri-cli --version "^2.0.0" --locked
 
       - name: Build Tauri app (Windows)
         if: runner.os == 'Windows'
@@ -203,8 +208,13 @@ jobs:
           workspaces: client/src-tauri
           key: client-android
 
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
       - name: Install tauri-cli
-        uses: taiki-e/install-action@cargo-tauri
+        run: cargo binstall -y tauri-cli --version "^2.0.0" --locked
 
       - name: Build Android APK
         working-directory: client
@@ -253,8 +263,13 @@ jobs:
           workspaces: client/src-tauri
           key: client-ios
 
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
       - name: Install tauri-cli
-        uses: taiki-e/install-action@cargo-tauri
+        run: cargo binstall -y tauri-cli --version "^2.0.0" --locked
 
       - name: Initialize iOS project
         working-directory: client
