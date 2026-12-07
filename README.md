@@ -119,6 +119,13 @@ The sender should see **Delivered directly.** after the receiver stores
 the message in local history. Send a reply from the other device and reopen
 the chat on both devices to verify that each message appears once.
 
+In `cargo tauri dev`, look for `[p2p direct] message=queued` and
+`message=delivered` on the sender, and `message=received` on the recipient.
+Each line shows `transport=udp`, the sender and recipient IP addresses and
+ports, and a shared SHA-256 fingerprint of the message ID, timestamp and text.
+`queued` means KCP accepted the message. `delivered` means the sender received
+confirmation from the other client. These lines appear for direct chat text.
+
 New text up to 8 KiB uses a ready direct LAN session. Text without a ready
 session and larger messages use WebSocket, as do edits, deletions and
 attachments. If direct delivery is unconfirmed, the outgoing text remains

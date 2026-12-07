@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::{self, JoinHandle};
@@ -24,6 +25,26 @@ struct SendText {
     frame: TextFrame,
     receipt: Option<oneshot::Sender<()>>,
     result: oneshot::Sender<Result<(), &'static str>>,
+}
+
+struct PendingReceipt {
+    confirmed: oneshot::Sender<()>,
+    hash: Option<[u8; 32]>,
+}
+
+fn message_hash(message: &DirectMessage) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(message.id.as_bytes());
+    hash.update(message.ts.to_be_bytes());
+    hash.update(message.text.as_bytes());
+    hash.finalize().into()
+}
+
+fn log_message(stage: &str, from: SocketAddr, to: SocketAddr, hash: [u8; 32]) {
+    eprintln!(
+        "[p2p direct] message={stage} transport=udp from={from} to={to} sha256={}",
+        hex::encode(hash),
+    );
 }
 
 pub struct DirectTransport {
@@ -75,7 +96,12 @@ impl DirectTransport {
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut challenge = None;
         let mut established = false;
-        let mut receipts = HashMap::<String, oneshot::Sender<()>>::new();
+        let mut receipts = HashMap::<String, PendingReceipt>::new();
+        let local = if cfg!(debug_assertions) {
+            self.socket.local_addr().ok()
+        } else {
+            None
+        };
         let mut buffer = [0; MAX_DATAGRAM + 1];
         let clock = Instant::now();
         let mut text_tick = time::interval(TEXT_INTERVAL);
@@ -113,7 +139,7 @@ impl DirectTransport {
                 Some(request) = outgoing.recv() => {
                     let result = match text.as_mut() {
                         Some(channel) => {
-                            receipts.retain(|_, receipt| !receipt.is_closed());
+                            receipts.retain(|_, receipt| !receipt.confirmed.is_closed());
                             if receipts.len() >= 16 && request.receipt.is_some() {
                                 Err("Too many direct messages are awaiting confirmation")
                             } else {
@@ -126,7 +152,12 @@ impl DirectTransport {
                     if let (Ok(()), TextFrame::Message(message), Some(receipt)) =
                         (result, request.frame, request.receipt)
                     {
-                        receipts.insert(message.id, receipt);
+                        let hash = local.map(|from| {
+                            let hash = message_hash(&message);
+                            log_message("queued", from, self.address, hash);
+                            hash
+                        });
+                        receipts.insert(message.id, PendingReceipt { confirmed: receipt, hash });
                     }
                     let _ = request.result.send(result);
                 }
@@ -169,17 +200,25 @@ impl DirectTransport {
                                         let _ = self.socket.send_to(&reply, self.address).await;
                                     }
                                     for frame in received {
-                                        let id = match &frame {
+                                        let message = match &frame {
                                             TextFrame::Receipt { id } => {
                                                 if let Some(receipt) = receipts.remove(id) {
-                                                    let _ = receipt.send(());
+                                                    if let (Some(from), Some(hash)) = (local, receipt.hash) {
+                                                        log_message("delivered", from, source, hash);
+                                                    }
+                                                    let _ = receipt.confirmed.send(());
                                                 }
                                                 continue;
                                             }
-                                            TextFrame::Message(message) => Some(message.id.clone()),
+                                            TextFrame::Message(message) => {
+                                                Some((message.id.clone(), local.map(|_| message_hash(message))))
+                                            }
                                             TextFrame::Test { .. } => None,
                                         };
-                                        if let (true, Some(id)) = (on_frame(frame).await, id) {
+                                        if let (true, Some((id, hash))) = (on_frame(frame).await, message) {
+                                            if let (Some(to), Some(hash)) = (local, hash) {
+                                                log_message("received", source, to, hash);
+                                            }
                                             if channel.send(&TextFrame::Receipt { id }).is_err() {
                                                 eprintln!("[p2p direct] peer={peer} text=receipt_not_queued");
                                             }
