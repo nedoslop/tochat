@@ -19,6 +19,21 @@ pub struct LocalMsg {
     pub read: bool,
 }
 
+impl LocalMsg {
+    pub fn new_text(id: String, ts: i64, direction: &str, payload: String) -> Self {
+        Self {
+            id,
+            direction: direction.into(),
+            ts,
+            edit_ts: ts,
+            kind: "text".into(),
+            payload,
+            plaintext: true,
+            read: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalPeer {
     pub id: i64,
@@ -209,6 +224,43 @@ impl Database {
                 read as i64
             ],
         );
+    }
+
+    /// Returns true only for the first successful insert. Retries must not
+    /// undo edits, deletions, or read state on a message already in history.
+    pub async fn store_direct_text(&self, peer: i64, message: &LocalMsg) -> Result<bool, String> {
+        let conn = self.conn.lock().await;
+        let inserted = conn
+            .execute(
+                "INSERT INTO messages
+                 (peer_id, id, direction, ts, edit_ts, kind, payload, plaintext, read)
+                 VALUES (?1, ?2, ?3, ?4, ?4, 'text', ?5, 1, 0)
+                 ON CONFLICT(peer_id, id) DO NOTHING",
+                params![
+                    peer,
+                    message.id,
+                    message.direction,
+                    message.ts,
+                    message.payload
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        if inserted != 0 {
+            return Ok(true);
+        }
+        let same_message = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages
+                 WHERE peer_id = ?1 AND id = ?2 AND direction = ?3 AND ts = ?4 AND kind = 'text')",
+                params![peer, message.id, message.direction, message.ts],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if same_message {
+            Ok(false)
+        } else {
+            Err("Message ID conflicts with existing history".into())
+        }
     }
 
     /// Batched upsert in ONE transaction. A 50-message history part used to

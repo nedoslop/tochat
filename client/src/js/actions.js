@@ -247,8 +247,10 @@ function mergeSent(peerId, msg) {
   else cache.push(msg);
 }
 
+let sendingText = false;
+
 export async function send() {
-  if (state.currentPeer === null) return;
+  if (state.currentPeer === null || sendingText) return;
   if (state.blocked.has(state.currentPeer)) {
     return toast(
       "You cannot send messages to a blocked user. Unblock them first.",
@@ -260,19 +262,34 @@ export async function send() {
   const peer = state.currentPeer;
   if (peer === null || !Number.isInteger(peer) || peer < 0) return;
 
+  const sendButton = document.getElementById("send-btn");
+  sendingText = true;
+  sendButton.disabled = true;
   try {
     const msg = await invoke("send_message", { to: peer, text });
-    input.value = "";
-    input.style.height = "auto";
+    if (state.currentPeer === peer && input.value === text) {
+      input.value = "";
+      input.style.height = "auto";
+    }
     if (peer !== NOTES_PEER) {
       state.pending.delete(peer);
       state.peers.add(peer);
     }
     mergeSent(peer, msg);
     renderSidebar();
-    if (state.currentPeer === peer) renderMessages();
+    if (state.currentPeer === peer) {
+      renderMessages();
+      if (msg.direct_delivery === "confirmed") {
+        toast("Delivered directly.");
+      } else if (msg.direct_delivery === "unconfirmed") {
+        toast("Direct delivery could not be confirmed.");
+      }
+    }
   } catch (e) {
     toast("Send error: " + e);
+  } finally {
+    sendingText = false;
+    sendButton.disabled = false;
   }
 }
 

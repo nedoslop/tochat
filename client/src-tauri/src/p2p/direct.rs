@@ -1,6 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,7 +11,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::{self, JoinHandle};
 use tokio::time::{self, Instant, MissedTickBehavior};
 
-use super::text::{TextChannel, MAX_DATAGRAM, MAX_TEXT_BYTES};
+use super::text::{DirectMessage, TextChannel, TextFrame, MAX_DATAGRAM, MAX_TEST_TEXT_BYTES};
 use super::{random_nonce, Nonce, SecureLanProbe, ACK, PROBE};
 
 const PING: u8 = 3;
@@ -19,7 +21,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(12);
 const TEXT_INTERVAL: Duration = Duration::from_millis(50);
 
 struct SendText {
-    text: String,
+    frame: TextFrame,
+    receipt: Option<oneshot::Sender<()>>,
     result: oneshot::Sender<Result<(), &'static str>>,
 }
 
@@ -56,18 +59,23 @@ impl DirectTransport {
         }
     }
 
-    async fn maintain(
+    async fn maintain<F>(
         self,
         peer: i64,
         mut outgoing: mpsc::Receiver<SendText>,
-        on_text: impl Fn(String),
-    ) -> &'static str {
+        ready: Arc<AtomicBool>,
+        on_frame: impl Fn(TextFrame) -> F,
+    ) -> &'static str
+    where
+        F: Future<Output = bool>,
+    {
         let idle = time::sleep(IDLE_TIMEOUT);
         tokio::pin!(idle);
         let mut heartbeat = time::interval(HEARTBEAT_INTERVAL);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut challenge = None;
         let mut established = false;
+        let mut receipts = HashMap::<String, oneshot::Sender<()>>::new();
         let mut buffer = [0; MAX_DATAGRAM + 1];
         let clock = Instant::now();
         let mut text_tick = time::interval(TEXT_INTERVAL);
@@ -104,10 +112,22 @@ impl DirectTransport {
                 }
                 Some(request) = outgoing.recv() => {
                     let result = match text.as_mut() {
-                        Some(channel) => channel.send(&request.text),
+                        Some(channel) => {
+                            receipts.retain(|_, receipt| !receipt.is_closed());
+                            if receipts.len() >= 16 && request.receipt.is_some() {
+                                Err("Too many direct messages are awaiting confirmation")
+                            } else {
+                                channel.send(&request.frame)
+                            }
+                        }
                         None if self.lan_text => Err("The direct text channel closed. Run the encrypted LAN check again"),
                         None => Err("Direct test text requires an encrypted LAN session"),
                     };
+                    if let (Ok(()), TextFrame::Message(message), Some(receipt)) =
+                        (result, request.frame, request.receipt)
+                    {
+                        receipts.insert(message.id, receipt);
+                    }
                     let _ = request.result.send(result);
                 }
                 _ = text_tick.tick(), if text.as_ref().is_some_and(TextChannel::ready) => {
@@ -120,6 +140,8 @@ impl DirectTransport {
                         }
                         Err(reason) => {
                             text = None;
+                            ready.store(false, Ordering::Relaxed);
+                            receipts.clear();
                             eprintln!("[p2p direct] peer={peer} text=closed reason={reason}");
                         }
                     }
@@ -136,17 +158,38 @@ impl DirectTransport {
                     if established && TextChannel::is_frame(&buffer[..size]) {
                         if let Some(channel) = text.as_mut() {
                             let was_ready = channel.ready();
-                            match channel.receive(&self.cipher.text, &buffer[..size], &on_text) {
+                            let mut received = Vec::new();
+                            match channel.receive(&self.cipher.text, &buffer[..size], |frame| received.push(frame)) {
                                 Ok(reply) => {
                                     if !was_ready && channel.ready() {
+                                        ready.store(true, Ordering::Relaxed);
                                         eprintln!("[p2p direct] peer={peer} text=ready");
                                     }
                                     if let Some(reply) = reply {
                                         let _ = self.socket.send_to(&reply, self.address).await;
                                     }
+                                    for frame in received {
+                                        let id = match &frame {
+                                            TextFrame::Receipt { id } => {
+                                                if let Some(receipt) = receipts.remove(id) {
+                                                    let _ = receipt.send(());
+                                                }
+                                                continue;
+                                            }
+                                            TextFrame::Message(message) => Some(message.id.clone()),
+                                            TextFrame::Test { .. } => None,
+                                        };
+                                        if let (true, Some(id)) = (on_frame(frame).await, id) {
+                                            if channel.send(&TextFrame::Receipt { id }).is_err() {
+                                                eprintln!("[p2p direct] peer={peer} text=receipt_not_queued");
+                                            }
+                                        }
+                                    }
                                 }
                                 Err(reason) => {
                                     text = None;
+                                    ready.store(false, Ordering::Relaxed);
+                                    receipts.clear();
                                     eprintln!("[p2p direct] peer={peer} text=closed reason={reason}");
                                 }
                             }
@@ -192,7 +235,8 @@ pub struct DirectSessions {
 
 struct Session {
     task: JoinHandle<()>,
-    outgoing: mpsc::Sender<SendText>,
+    outgoing: DirectSender,
+    ready: Arc<AtomicBool>,
 }
 
 impl Drop for Session {
@@ -201,19 +245,59 @@ impl Drop for Session {
     }
 }
 
+#[derive(Clone)]
+pub struct DirectSender(mpsc::Sender<SendText>);
+
+impl DirectSender {
+    async fn submit(
+        &self,
+        frame: TextFrame,
+        receipt: Option<oneshot::Sender<()>>,
+    ) -> Result<(), &'static str> {
+        let (result, response) = oneshot::channel();
+        self.0
+            .try_send(SendText {
+                frame,
+                receipt,
+                result,
+            })
+            .map_err(|error| match error {
+                mpsc::error::TrySendError::Full(_) => "The direct text queue is full",
+                mpsc::error::TrySendError::Closed(_) => "The direct session was closed",
+            })?;
+        response
+            .await
+            .map_err(|_| "The direct session was closed")?
+    }
+
+    pub async fn queue_message(&self, message: DirectMessage) -> Option<oneshot::Receiver<()>> {
+        let (receipt, confirmed) = oneshot::channel();
+        self.submit(TextFrame::Message(message), Some(receipt))
+            .await
+            .ok()?;
+        Some(confirmed)
+    }
+}
+
 impl DirectSessions {
-    pub async fn start(
+    pub async fn start<F>(
         &self,
         peer: i64,
         transport: DirectTransport,
-        on_text: impl Fn(String) + Send + 'static,
-    ) {
+        on_frame: impl Fn(TextFrame) -> F + Send + 'static,
+    ) where
+        F: Future<Output = bool> + Send,
+    {
         let mut sessions = self.sessions.lock().await;
         let registry = Arc::downgrade(&self.sessions);
         let (outgoing, receiver) = mpsc::channel(4);
+        let ready = Arc::new(AtomicBool::new(false));
+        let task_ready = ready.clone();
         eprintln!("[p2p direct] peer={peer} session=connecting");
         let task = tokio::spawn(async move {
-            let reason = transport.maintain(peer, receiver, on_text).await;
+            let reason = transport
+                .maintain(peer, receiver, task_ready, on_frame)
+                .await;
             if let Some(registry) = registry.upgrade() {
                 let mut sessions = registry.lock().await;
                 if sessions
@@ -225,15 +309,34 @@ impl DirectSessions {
                 }
             }
         });
-        if sessions.insert(peer, Session { task, outgoing }).is_some() {
+        if sessions
+            .insert(
+                peer,
+                Session {
+                    task,
+                    outgoing: DirectSender(outgoing),
+                    ready,
+                },
+            )
+            .is_some()
+        {
             eprintln!("[p2p direct] peer={peer} session=replaced");
         }
     }
 
+    pub async fn message_sender(&self, peer: i64) -> Option<DirectSender> {
+        self.sessions
+            .lock()
+            .await
+            .get(&peer)
+            .filter(|session| session.ready.load(Ordering::Relaxed))
+            .map(|session| session.outgoing.clone())
+    }
+
     pub async fn send_test_text(&self, peer: i64, text: String) -> Result<(), String> {
-        if text.trim().is_empty() || text.len() > MAX_TEXT_BYTES {
+        if text.trim().is_empty() || text.len() > MAX_TEST_TEXT_BYTES {
             return Err(format!(
-                "Enter between 1 and {MAX_TEXT_BYTES} bytes of text"
+                "Enter between 1 and {MAX_TEST_TEXT_BYTES} bytes of text"
             ));
         }
         let outgoing = self
@@ -243,16 +346,9 @@ impl DirectSessions {
             .get(&peer)
             .map(|session| session.outgoing.clone())
             .ok_or("Run the encrypted LAN check on both devices first")?;
-        let (result, response) = oneshot::channel();
         outgoing
-            .try_send(SendText { text, result })
-            .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => "The direct test text queue is full",
-                mpsc::error::TrySendError::Closed(_) => "The direct session was closed",
-            })?;
-        response
+            .submit(TextFrame::Test { text }, None)
             .await
-            .map_err(|_| "The direct session was closed")?
             .map_err(str::to_owned)
     }
 
@@ -269,7 +365,12 @@ impl DirectSessions {
 
 #[cfg(test)]
 mod tests {
+    use std::future;
+    use std::path::Path;
+
     use super::*;
+    use crate::db::{Database, LocalMsg};
+    use crate::util::random_id;
 
     async fn transport_pair(lan_text: bool) -> (DirectTransport, DirectTransport) {
         let alice = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -306,11 +407,17 @@ mod tests {
         let (alice_received, mut from_bob) = mpsc::unbounded_channel();
         let (bob_received, mut from_alice) = mpsc::unbounded_channel();
         tokio::join!(
-            alice.start(20, alice_transport, move |text| {
-                let _ = alice_received.send(text);
+            alice.start(20, alice_transport, move |frame| {
+                if let TextFrame::Test { text } = frame {
+                    let _ = alice_received.send(text);
+                }
+                future::ready(true)
             }),
-            bob.start(10, bob_transport, move |text| {
-                let _ = bob_received.send(text);
+            bob.start(10, bob_transport, move |frame| {
+                if let TextFrame::Test { text } = frame {
+                    let _ = bob_received.send(text);
+                }
+                future::ready(true)
             }),
         );
 
@@ -339,22 +446,139 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn chat_receipts_follow_storage_and_retries_keep_one_history_row() {
+        async fn receive(
+            db: Database,
+            peer: i64,
+            events: mpsc::UnboundedSender<String>,
+            frame: TextFrame,
+        ) -> bool {
+            let TextFrame::Message(message) = frame else {
+                return false;
+            };
+            let row = LocalMsg::new_text(message.id, message.ts, "in", message.text);
+            match db.store_direct_text(peer, &row).await {
+                Ok(inserted) => {
+                    if inserted {
+                        events.send(row.id).unwrap();
+                    }
+                    true
+                }
+                Err(_) => false,
+            }
+        }
+
+        async fn wait_for_sender(sessions: &DirectSessions, peer: i64) -> DirectSender {
+            loop {
+                if let Some(sender) = sessions.message_sender(peer).await {
+                    return sender;
+                }
+                time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        let alice = DirectSessions::default();
+        let bob = DirectSessions::default();
+        let alice_db = Database::open(Path::new(":memory:")).unwrap();
+        let bob_db = Database::open(Path::new(":memory:")).unwrap();
+        let (alice_transport, bob_transport) = transport_pair(true).await;
+        let (alice_events, mut from_bob) = mpsc::unbounded_channel();
+        let (bob_events, mut from_alice) = mpsc::unbounded_channel();
+        let alice_store = alice_db.clone();
+        let bob_store = bob_db.clone();
+        tokio::join!(
+            alice.start(20, alice_transport, move |frame| {
+                receive(alice_store.clone(), 20, alice_events.clone(), frame)
+            }),
+            bob.start(10, bob_transport, move |frame| {
+                receive(bob_store.clone(), 10, bob_events.clone(), frame)
+            }),
+        );
+
+        time::timeout(Duration::from_secs(8), async {
+            let (alice_sender, bob_sender) =
+                tokio::join!(wait_for_sender(&alice, 20), wait_for_sender(&bob, 10));
+            let alice_message = DirectMessage {
+                id: random_id(),
+                ts: 100,
+                text: "Привет".into(),
+            };
+            let bob_message = DirectMessage {
+                id: random_id(),
+                ts: 200,
+                text: "Hello ".repeat(1100),
+            };
+            for (db, peer, message) in
+                [(&alice_db, 20, &alice_message), (&bob_db, 10, &bob_message)]
+            {
+                let local =
+                    LocalMsg::new_text(message.id.clone(), message.ts, "out", message.text.clone());
+                assert!(db.store_direct_text(peer, &local).await.unwrap());
+            }
+            let (to_bob, to_alice) = tokio::join!(
+                alice_sender.queue_message(alice_message.clone()),
+                bob_sender.queue_message(bob_message.clone()),
+            );
+            to_bob.unwrap().await.unwrap();
+            to_alice.unwrap().await.unwrap();
+            assert_eq!(
+                from_alice.recv().await.as_deref(),
+                Some(alice_message.id.as_str())
+            );
+            assert_eq!(
+                from_bob.recv().await.as_deref(),
+                Some(bob_message.id.as_str())
+            );
+            assert_eq!(
+                alice_db
+                    .get_message(20, &bob_message.id)
+                    .await
+                    .unwrap()
+                    .payload,
+                bob_message.text
+            );
+            assert_eq!(
+                bob_db
+                    .get_message(10, &alice_message.id)
+                    .await
+                    .unwrap()
+                    .payload,
+                "Привет"
+            );
+
+            let mut conflicting = alice_message.clone();
+            conflicting.ts += 1;
+            let receipt = alice_sender.queue_message(conflicting).await.unwrap();
+            assert!(time::timeout(Duration::from_millis(300), receipt)
+                .await
+                .is_err());
+
+            let repeated = alice_sender.queue_message(alice_message).await.unwrap();
+            repeated.await.unwrap();
+            assert_eq!(bob_db.get_messages(10, None, None).await.len(), 2);
+            assert!(from_alice.try_recv().is_err());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn simultaneous_sessions_stay_alive_and_release_their_sockets() {
         let alice = DirectSessions::default();
         let bob = DirectSessions::default();
         let (first_alice, first_bob) = transport_pair(false).await;
         let first_address = first_alice.socket.local_addr().unwrap();
         tokio::join!(
-            alice.start(20, first_alice, |_| {}),
-            bob.start(10, first_bob, |_| {})
+            alice.start(20, first_alice, |_| future::ready(false)),
+            bob.start(10, first_bob, |_| future::ready(false))
         );
         let old_task = alice.sessions.lock().await[&20].task.abort_handle();
 
         let (second_alice, second_bob) = transport_pair(false).await;
         let second_address = second_alice.socket.local_addr().unwrap();
         tokio::join!(
-            alice.start(20, second_alice, |_| {}),
-            bob.start(10, second_bob, |_| {})
+            alice.start(20, second_alice, |_| future::ready(false)),
+            bob.start(10, second_bob, |_| future::ready(false))
         );
         time::timeout(Duration::from_secs(2), async {
             while !old_task.is_finished() {
@@ -370,6 +594,7 @@ mod tests {
         time::sleep(IDLE_TIMEOUT + HEARTBEAT_INTERVAL).await;
         assert_eq!(alice.sessions.lock().await.len(), 1);
         assert_eq!(bob.sessions.lock().await.len(), 1);
+        assert!(alice.message_sender(20).await.is_none());
 
         let current_task = alice.sessions.lock().await[&20].task.abort_handle();
         alice.close_matching(|peer| peer == 20).await;

@@ -72,7 +72,7 @@ impl SecureLanProbe {
     pub fn new(psk: &[u8; 32], local_id: i64, peer_id: i64) -> Self {
         Self {
             probe: PacketCipher::new(b"tochat encrypted LAN probe v1", psk, local_id, peer_id),
-            text: PacketCipher::new(b"tochat direct text v1", psk, local_id, peer_id),
+            text: PacketCipher::new(b"tochat direct text v2", psk, local_id, peer_id),
         }
     }
 

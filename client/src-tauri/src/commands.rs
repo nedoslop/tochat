@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::crypto::{decode_psk, validate_secret, EncryptionConfig, EncryptionMethod};
 use crate::db::LocalMsg;
-use crate::p2p::{check_connection, LanProbe, SecureLanProbe};
+use crate::p2p::{check_connection, DirectMessage, LanProbe, SecureLanProbe, TextFrame};
 use crate::protocol::{ClientMsg, MessageKind, P2pSignal, UserStatus};
 use crate::state::{read_theme, theme_path, user_db_path, AppState};
 use crate::util::{decode_data_url, decode_payload_bytes, now_ms, random_id};
@@ -214,11 +214,43 @@ pub async fn check_lan_connection(
     };
     session.lan_probe = None;
     if let Some(transport) = transport {
-        let app = state.app.clone();
+        let db = state.active_db().await?;
+        let app_state = Arc::downgrade(state.inner());
         state
             .direct_sessions
-            .start(peer, transport, move |text| {
-                let _ = app.emit("direct-test-text", json!({ "peer": peer, "text": text }));
+            .start(peer, transport, move |frame| {
+                let db = db.clone();
+                let app_state = app_state.clone();
+                async move {
+                    let Some(state) = app_state.upgrade() else {
+                        return false;
+                    };
+                    match frame {
+                        TextFrame::Message(message) => {
+                            let local =
+                                LocalMsg::new_text(message.id, message.ts, "in", message.text);
+                            match db.store_direct_text(peer, &local).await {
+                                Ok(inserted) => {
+                                    if inserted {
+                                        ws::publish_incoming(&state, peer, &local).await;
+                                    }
+                                    true
+                                }
+                                Err(_) => {
+                                    eprintln!("[p2p direct] peer={peer} text=storage_error");
+                                    false
+                                }
+                            }
+                        }
+                        TextFrame::Test { text } if cfg!(debug_assertions) => {
+                            let _ = state
+                                .app
+                                .emit("direct-test-text", json!({ "peer": peer, "text": text }));
+                            true
+                        }
+                        _ => false,
+                    }
+                }
             })
             .await;
     }
@@ -251,8 +283,71 @@ pub async fn send_message(
     to: i64,
     text: String,
     state: State<'_, Arc<AppState>>,
-) -> Result<LocalMsg, String> {
-    send_media(to, "text".into(), text, state).await
+) -> Result<TextSendResult, String> {
+    if to > 0 && DirectMessage::supports(&text) {
+        let db = state.active_db().await?;
+        if let Some(sender) = state.direct_sessions.message_sender(to).await {
+            let message = LocalMsg::new_text(random_id(), now_ms(), "out", text);
+            db.store_direct_text(to, &message).await?;
+            let queued = sender
+                .queue_message(DirectMessage {
+                    id: message.id.clone(),
+                    ts: message.ts,
+                    text: message.payload.clone(),
+                })
+                .await;
+            let direct_delivery = if let Some(receipt) = queued {
+                // Once admitted to KCP, only the matching application receipt
+                // confirms persistence. Do not send an ambiguous delivery again over WS.
+                let outcome = tokio::time::timeout(Duration::from_secs(8), receipt).await;
+                Some(if matches!(outcome, Ok(Ok(()))) {
+                    DirectDelivery::Confirmed
+                } else {
+                    DirectDelivery::Unconfirmed
+                })
+            } else {
+                send_outgoing(
+                    &state,
+                    to,
+                    &message.id,
+                    message.ts,
+                    message.edit_ts,
+                    MessageKind::Text,
+                    &message.payload,
+                    false,
+                )
+                .await?;
+                None
+            };
+            // A read receipt can arrive on WebSocket while this call is
+            // waiting for the direct delivery receipt.
+            let message = db.get_message(to, &message.id).await.unwrap_or(message);
+            return Ok(TextSendResult {
+                message,
+                direct_delivery,
+            });
+        }
+    }
+    let message = send_media(to, "text".into(), text, state).await?;
+    Ok(TextSendResult {
+        message,
+        direct_delivery: None,
+    })
+}
+
+#[derive(Serialize)]
+pub struct TextSendResult {
+    #[serde(flatten)]
+    message: LocalMsg,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct_delivery: Option<DirectDelivery>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DirectDelivery {
+    Confirmed,
+    Unconfirmed,
 }
 
 #[tauri::command]

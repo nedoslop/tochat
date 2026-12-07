@@ -1,11 +1,13 @@
 use std::io::{self, Write};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use kcp::Kcp;
+use serde::{Deserialize, Serialize};
 
 use super::{random_nonce, secure::PacketCipher, Nonce};
 
-const PREFIX: &[u8; 4] = b"TCT1";
+const PREFIX: &[u8; 4] = b"TCT2";
 const HELLO: u8 = 1;
 const READY: u8 = 2;
 const SEGMENT: u8 = 3;
@@ -17,7 +19,50 @@ const KCP_MTU: usize = 1100;
 const CONVERSATION: u32 = 1;
 const FRAME_OVERHEAD: usize = HEADER_LEN + 24 + 16;
 pub(super) const MAX_DATAGRAM: usize = FRAME_OVERHEAD + KCP_MTU;
-pub(super) const MAX_TEXT_BYTES: usize = 512;
+pub(super) const MAX_TEST_TEXT_BYTES: usize = 512;
+const MAX_CHAT_TEXT_BYTES: usize = 8 * 1024;
+const MAX_FRAME_BYTES: usize = 6 * MAX_CHAT_TEXT_BYTES + 128;
+const MAX_DATA_SEGMENTS: usize = 64;
+const MAX_TOTAL_SEGMENTS: usize = 128;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectMessage {
+    pub id: String,
+    pub ts: i64,
+    pub text: String,
+}
+
+impl DirectMessage {
+    pub fn supports(text: &str) -> bool {
+        !text.is_empty() && text.len() <= MAX_CHAT_TEXT_BYTES
+    }
+
+    fn is_valid(&self) -> bool {
+        self.ts > 0 && Self::supports(&self.text) && valid_id(&self.id)
+    }
+}
+
+fn valid_id(id: &str) -> bool {
+    id.len() == 24 && STANDARD.decode(id).is_ok_and(|bytes| bytes.len() == 16)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TextFrame {
+    Test { text: String },
+    Message(DirectMessage),
+    Receipt { id: String },
+}
+
+impl TextFrame {
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::Test { text } => !text.is_empty() && text.len() <= MAX_TEST_TEXT_BYTES,
+            Self::Message(message) => message.is_valid(),
+            Self::Receipt { id } => valid_id(id),
+        }
+    }
+}
 
 struct PacketOutput(SyncSender<Vec<u8>>);
 
@@ -69,24 +114,34 @@ impl TextChannel {
         self.seal(cipher, HELLO, NO_RECIPIENT, &[])
     }
 
-    pub(super) fn send(&mut self, text: &str) -> Result<(), &'static str> {
+    pub(super) fn send(&mut self, frame: &TextFrame) -> Result<(), &'static str> {
         if !self.ready() {
             return Err("Direct LAN text is not ready on both devices");
         }
-        if self.kcp.wait_snd() != 0 {
-            return Err("The previous direct test text is still pending");
+        if !frame.is_valid() {
+            return Err("Invalid direct text message");
+        }
+        let payload = serde_json::to_vec(frame).map_err(|_| "Could not encode direct text")?;
+        // Leave capacity for receipts even when several outgoing messages are queued.
+        let limit = if matches!(frame, TextFrame::Receipt { .. }) {
+            MAX_TOTAL_SEGMENTS
+        } else {
+            MAX_DATA_SEGMENTS
+        };
+        if self.kcp.wait_snd() + payload.len().div_ceil(self.kcp.mss()) > limit {
+            return Err("The direct text queue is full");
         }
         self.kcp
-            .send(text.as_bytes())
+            .send(&payload)
             .map(|_| ())
-            .map_err(|_| "Could not queue direct test text")
+            .map_err(|_| "Could not queue direct text")
     }
 
     pub(super) fn receive(
         &mut self,
         cipher: &PacketCipher,
         frame: &[u8],
-        on_text: &impl Fn(String),
+        mut on_frame: impl FnMut(TextFrame),
     ) -> Result<Option<Vec<u8>>, &'static str> {
         if !Self::is_frame(frame) || !(FRAME_OVERHEAD..=MAX_DATAGRAM).contains(&frame.len()) {
             return Ok(None);
@@ -110,18 +165,20 @@ impl TextChannel {
                 self.kcp
                     .input(&payload)
                     .map_err(|_| "invalid_kcp_segment")?;
-                let mut message = [0; MAX_TEXT_BYTES];
                 while let Ok(size) = self.kcp.peeksize() {
-                    if !(1..=message.len()).contains(&size) {
+                    if !(1..=MAX_FRAME_BYTES).contains(&size) {
                         return Err("invalid_text_size");
                     }
+                    let mut message = vec![0; size];
                     let size = self
                         .kcp
                         .recv(&mut message)
                         .map_err(|_| "text_receive_error")?;
-                    let text = std::str::from_utf8(&message[..size])
-                        .map_err(|_| "invalid_text_encoding")?;
-                    on_text(text.to_owned());
+                    if let Ok(frame) = serde_json::from_slice::<TextFrame>(&message[..size]) {
+                        if frame.is_valid() {
+                            on_frame(frame);
+                        }
+                    }
                 }
                 Ok(None)
             }
@@ -183,10 +240,15 @@ mod tests {
         let mut alice = TextChannel::new().unwrap();
         let mut bob = TextChannel::new().unwrap();
         let received = RefCell::new(Vec::new());
-        let save = |text| received.borrow_mut().push(text);
+        let save = |frame| match frame {
+            TextFrame::Test { text } => received.borrow_mut().push(text),
+            other => panic!("unexpected frame: {other:?}"),
+        };
         let no_text = |_| panic!("unexpected text");
 
-        assert!(alice.send("not ready").is_err());
+        let text = "Привет по LAN";
+        let frame = TextFrame::Test { text: text.into() };
+        assert!(alice.send(&frame).is_err());
         let hello = alice.hello(&alice_cipher).unwrap();
         assert!(bob
             .receive(&wrong_cipher, &hello, &no_text)
@@ -201,9 +263,7 @@ mod tests {
             .unwrap();
         bob.receive(&bob_cipher, &ready, &no_text).unwrap();
 
-        let text = "Привет по LAN";
-        alice.send(text).unwrap();
-        assert!(alice.send("still pending").is_err());
+        alice.send(&frame).unwrap();
         let (first_ms, first) = (0..200)
             .step_by(50)
             .find_map(|ms| {

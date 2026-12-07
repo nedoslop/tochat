@@ -17,6 +17,7 @@ use crate::protocol::{ClientMsg, P2pSignal};
 pub use direct::{DirectSessions, DirectTransport};
 pub use secure::SecureLanProbe;
 use secure::SECURE_PACKET_SIZE;
+pub use text::{DirectMessage, TextFrame};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
@@ -160,7 +161,7 @@ pub async fn check_connection(
                 if let Some((address, attempt)) = confirmed_route {
                     return Ok(protection.map(|cipher| DirectTransport::new(
                         socket, address, attempt, routes, cipher,
-                        stun_candidate.is_none() && cfg!(debug_assertions),
+                        stun_candidate.is_none(),
                     )));
                 }
                 if stun_candidate.is_some() {

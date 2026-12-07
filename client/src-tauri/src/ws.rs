@@ -1,4 +1,4 @@
-use crate::db::{Database, MsgRow};
+use crate::db::{Database, LocalMsg, MsgRow};
 use crate::protocol::{
     ClientMsg, ServerMsg, StoredMsg, UserStatus, P2P_VERSION, P2P_VERSION_HEADER,
 };
@@ -529,21 +529,38 @@ async fn handle_incoming(
         )
         .await;
     }
+    publish_incoming(
+        state,
+        from,
+        &LocalMsg {
+            id,
+            ts,
+            edit_ts,
+            kind,
+            payload: stored,
+            direction: "in".into(),
+            plaintext: is_plaintext,
+            read: false,
+        },
+    )
+    .await;
+}
 
+pub(crate) async fn publish_incoming(state: &Arc<AppState>, from: i64, message: &LocalMsg) {
     let window_focused = is_window_focused(&state.app);
     let _ = state.app.emit(
         "message",
         json!({
-            "id": id,
+            "id": message.id,
             "peer": from,
             "from": from,
-            "direction": "in",
-            "ts": ts,
-            "edit_ts": edit_ts,
-            "kind": kind,
-            "payload": stored,
-            "plaintext": is_plaintext,
-            "read": false,
+            "direction": message.direction,
+            "ts": message.ts,
+            "edit_ts": message.edit_ts,
+            "kind": message.kind,
+            "payload": message.payload,
+            "plaintext": message.plaintext,
+            "read": message.read,
             "window_focused": window_focused,
             "windowFocused": window_focused,
         }),
@@ -557,7 +574,7 @@ async fn handle_incoming(
     }
     play_notification_chirp();
     let display = peer_display_label(state, from).await;
-    let preview = preview_for(&kind, &stored);
+    let preview = preview_for(&message.kind, &message.payload);
     let title = format!("New message from {display}");
     let _ = state.app.emit(
         "in-app-notification",

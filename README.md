@@ -108,8 +108,21 @@ Repeat the encrypted check on both devices to replace the session.
 Signing out, leaving the chat, blocking the peer, or changing the chat key
 closes the local session. Watch for `session=closed` in the logs.
 
-These sessions carry connectivity checks and heartbeats. Chat messages
-still travel over WebSocket.
+## Send chat text directly on LAN
+
+Keep the server running for this check. On Mac and Windows, open the same
+chat with the same **Pre-shared key**, run **Check encrypted LAN connection**
+on both devices within 15 seconds, and wait for `text=ready` in both terminals.
+
+Type a short message in the normal composer and press **Send**.
+The sender should see **Delivered directly.** after the receiver stores
+the message in local history. Send a reply from the other device and reopen
+the chat on both devices to verify that each message appears once.
+
+New text up to 8 KiB uses a ready direct LAN session. Text without a ready
+session and larger messages use WebSocket, as do edits, deletions and
+attachments. If direct delivery is unconfirmed, the outgoing text remains
+in local history and that send ends without a transport change.
 
 ## Direct test text on LAN
 
