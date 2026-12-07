@@ -95,13 +95,14 @@ jobs:
         env:
           STATIC_VCRUNTIME: 'true'
           RUSTFLAGS: '--remap-path-prefix =/ -C link-arg=/DEBUG:NONE'
-        run: cargo tauri build --target x86_64-pc-windows-msvc
+        run: cargo tauri build --target x86_64-pc-windows-msvc --bundles msi,nsis
 
       - name: Collect Windows bundles
         shell: bash
         run: |
           mkdir -p out
           find client/src-tauri/target -path "*/release/bundle/*" -type f \( -name "*.msi" -o -name "*.exe" \) -exec cp {} out/ \;
+          cp client/src-tauri/target/x86_64-pc-windows-msvc/release/chat-client.exe out/tochat-windows-x86_64-portable.exe
           ls -la out/
 
       - uses: actions/upload-artifact@v4
