@@ -1,3 +1,4 @@
+mod direct;
 mod secure;
 mod stun;
 
@@ -12,6 +13,7 @@ use tokio::sync::mpsc;
 use tokio::time::{self, Instant, MissedTickBehavior};
 
 use crate::protocol::{ClientMsg, P2pSignal};
+pub use direct::{DirectSessions, DirectTransport};
 pub use secure::SecureLanProbe;
 use secure::SECURE_PACKET_SIZE;
 
@@ -77,7 +79,7 @@ pub async fn check_connection(
     stun_server: Option<SocketAddrV4>,
     ws: mpsc::UnboundedSender<ClientMsg>,
     mut signals: mpsc::Receiver<(u64, P2pSignal)>,
-) -> Result<(), String> {
+) -> Result<Option<DirectTransport>, String> {
     if stun_server.is_some() && protection.is_none() {
         return Err("Internet P2P checks require a chat pre-shared key".into());
     }
@@ -136,7 +138,7 @@ pub async fn check_connection(
     let mut interval = time::interval(PROBE_INTERVAL);
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut routes = HashSet::new();
-    let mut confirmed = false;
+    let mut confirmed_route = None;
     let mut diagnostics = ProbeDiagnostics::default();
     // An extra byte lets us reject oversized datagrams even when the OS truncates them.
     let mut buffer = [0; SECURE_PACKET_SIZE + 1];
@@ -144,7 +146,7 @@ pub async fn check_connection(
     loop {
         tokio::select! {
             _ = &mut deadline => {
-                let result = if confirmed {
+                let result = if confirmed_route.is_some() {
                     "confirmed"
                 } else {
                     diagnostics.timeout_reason(!routes.is_empty())
@@ -154,8 +156,10 @@ pub async fn check_connection(
                     diagnostics.peer_signals, routes.len(), diagnostics.udp_sent, diagnostics.udp_send_errors,
                     diagnostics.udp_received, diagnostics.candidate_datagrams, diagnostics.valid_packets,
                 );
-                if confirmed {
-                    return Ok(());
+                if let Some((address, attempt)) = confirmed_route {
+                    return Ok(protection.map(|cipher| DirectTransport::new(
+                        socket, address, attempt, routes, cipher,
+                    )));
                 }
                 if stun_candidate.is_some() {
                     return Err("No direct Internet P2P reply. Run the same check on both devices.".into());
@@ -203,7 +207,7 @@ pub async fn check_connection(
                         .map_err(|_| "Server connection closed".to_string())?;
                 }
             }
-            _ = interval.tick(), if !confirmed => {
+            _ = interval.tick(), if confirmed_route.is_none() => {
                 for &(address, nonce) in &routes {
                     let frame = encode_probe(protection.as_ref(), PROBE, nonce, challenge)?;
                     diagnostics.record_send(mode, socket.send_to(&frame, address).await);
@@ -229,14 +233,14 @@ pub async fn check_connection(
                 if kind == PROBE {
                     let frame = encode_probe(protection.as_ref(), ACK, nonce, echo)?;
                     diagnostics.record_send(mode, socket.send_to(&frame, address).await);
-                } else if kind == ACK && echo == challenge && !confirmed {
+                } else if kind == ACK && echo == challenge && confirmed_route.is_none() {
                     if protection.is_some() {
                         eprintln!("[p2p {mode}] udp=authenticated_ack");
                     } else {
                         eprintln!("[p2p {mode}] udp=probe_ack");
                     }
                     // Keep acknowledging the peer's probes briefly after our own reply arrives.
-                    confirmed = true;
+                    confirmed_route = Some((address, nonce));
                     deadline.as_mut().reset(Instant::now() + REPLY_GRACE);
                 }
             }

@@ -160,7 +160,7 @@ pub async fn check_lan_connection(
         None
     };
 
-    let (ip, stun_server, outbound, incoming) = {
+    let (ip, stun_server, outbound, registration, incoming) = {
         let mut ws = state.ws.lock().await;
         let session = ws.as_mut().ok_or_else(|| "Not connected".to_string())?;
         if !session.p2p_ready.load(Ordering::Relaxed) {
@@ -194,12 +194,29 @@ pub async fn check_lan_connection(
             return Err("A LAN check is already running".into());
         }
         let (signals, incoming) = mpsc::channel(8);
+        let registration = signals.downgrade();
         session.lan_probe = Some(LanProbe { peer, signals });
-        (ip, stun_server, session.tx.clone(), incoming)
+        (ip, stun_server, session.tx.clone(), registration, incoming)
     };
     drop(encryption);
 
-    check_connection(ip, peer, protection, stun_server, outbound, incoming).await
+    let transport = check_connection(ip, peer, protection, stun_server, outbound, incoming).await?;
+    let mut ws = state.ws.lock().await;
+    // A close or a newer check can invalidate this attempt before handoff.
+    let Some(session) = ws.as_mut().filter(|session| {
+        session.lan_probe.as_ref().is_some_and(|probe| {
+            registration
+                .upgrade()
+                .is_some_and(|sender| sender.same_channel(&probe.signals))
+        })
+    }) else {
+        return Err("P2P check was cancelled".into());
+    };
+    session.lan_probe = None;
+    if let Some(transport) = transport {
+        state.direct_sessions.start(peer, transport).await;
+    }
+    Ok(())
 }
 
 fn kind_from_str(s: &str) -> MessageKind {
@@ -605,6 +622,7 @@ pub async fn clear_chat(peer: i64, state: State<'_, Arc<AppState>>) -> Result<()
 #[tauri::command]
 pub async fn leave_chat(peer: i64, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     let db = state.active_db().await?;
+    state.close_peer_p2p(peer).await;
     db.delete_peer(peer).await;
     drop(db);
     let tx = { state.ws.lock().await.as_ref().map(|s| s.tx.clone()) };
@@ -616,6 +634,7 @@ pub async fn leave_chat(peer: i64, state: State<'_, Arc<AppState>>) -> Result<()
 
 #[tauri::command]
 pub async fn block_user(user_id: i64, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.close_peer_p2p(user_id).await;
     let tx = { state.ws.lock().await.as_ref().map(|s| s.tx.clone()) };
     if let Some(tx) = tx {
         let _ = tx.send(ClientMsg::BlockUser { user_id });
@@ -949,9 +968,7 @@ pub async fn set_encryption(
     db.set_encryption(peer, m.as_str(), secret.as_deref()).await;
     let mut map = state.encryption.write().await;
     map.set(peer, config);
-    if let Some(session) = state.ws.lock().await.as_mut() {
-        session.cancel_lan_probe(|id| id == peer);
-    }
+    state.close_peer_p2p(peer).await;
     Ok(())
 }
 

@@ -198,8 +198,14 @@ pub async fn disconnect(state: &Arc<AppState>) -> Result<(), String> {
 }
 
 async fn shutdown_current_session(state: &Arc<AppState>) {
-    let old = state.ws.lock().await.take();
+    let old = {
+        let mut ws = state.ws.lock().await;
+        let old = ws.take();
+        state.direct_sessions.close_matching(|_| true).await;
+        old
+    };
     let Some(mut s) = old else { return };
+    s.lan_probe = None;
     drop(s.tx);
     s.reader.abort();
     // A JoinHandle must never be polled again after completion. Only on
@@ -228,16 +234,13 @@ fn to_ws_url(base: &str) -> Result<String, String> {
     }
 }
 
-async fn cancel_lan_probe(
-    state: &AppState,
-    session_id: u64,
-    matches_peer: impl FnOnce(i64) -> bool,
-) {
+async fn close_p2p(state: &AppState, session_id: u64, matches_peer: impl Fn(i64) -> bool) {
     let mut ws = state.ws.lock().await;
     let Some(session) = ws.as_mut().filter(|session| session.id == session_id) else {
         return;
     };
-    session.cancel_lan_probe(matches_peer);
+    session.cancel_lan_probe(&matches_peer);
+    state.direct_sessions.close_matching(matches_peer).await;
 }
 
 async fn handle_server_msg(
@@ -395,17 +398,18 @@ async fn handle_server_msg(
             let _ = state.app.emit("error", json!(msg));
         }
         ServerMsg::Close { reason } => {
+            close_p2p(state, session_id, |_| true).await;
             let _ = state.app.emit("session-closed", json!(reason));
         }
         ServerMsg::ChatLeft { peer } => {
-            cancel_lan_probe(state, session_id, |id| id == peer).await;
+            close_p2p(state, session_id, |id| id == peer).await;
             if let Ok(db) = state.active_db().await {
                 db.delete_peer(peer).await;
             }
             let _ = state.app.emit("chat-left", json!({ "peer": peer }));
         }
         ServerMsg::Blocked { users } => {
-            cancel_lan_probe(state, session_id, |id| {
+            close_p2p(state, session_id, |id| {
                 users.iter().any(|user| user.id == id)
             })
             .await;

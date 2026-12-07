@@ -97,5 +97,16 @@ check logs `udp=probe_ack` instead.
 | `no_matching_ack` | A valid frame arrived, but no acknowledgment matched this check's challenge. |
 
 
-These checks exchange UDP probe packets. Chat messages still travel over
-WebSocket.
+## Direct session lifetime
+
+A successful encrypted check hands its UDP socket to a per-peer session.
+Run both clients from this revision and look for `session=established` in
+both terminals after the check. The session sends an encrypted heartbeat
+every 3 seconds and closes after 12 seconds without an authenticated reply.
+
+Repeat the encrypted check on both devices to replace the session.
+Signing out, leaving the chat, blocking the peer, or changing the chat key
+closes the local session. Watch for `session=closed` in the logs.
+
+These sessions carry connectivity checks and heartbeats. Chat messages
+still travel over WebSocket.

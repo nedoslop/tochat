@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use crate::audio::AudioManager;
 use crate::crypto::{build_cipher, Cipher, EncryptionConfig, EncryptionMethod};
 use crate::db::Database;
-use crate::p2p::LanProbe;
+use crate::p2p::{DirectSessions, LanProbe};
 use crate::protocol::{ClientMsg, UserStatus};
 
 /// Per-peer encryption: config + cached cipher.
@@ -108,6 +108,7 @@ pub struct AppState {
     pub db: RwLock<Option<Arc<Database>>>,
     pub me: RwLock<Option<Me>>,
     pub ws: Mutex<Option<WsSession>>,
+    pub direct_sessions: DirectSessions,
     /// Per-peer encryption state (in memory; persisted in the local DB).
     pub encryption: RwLock<EncryptionMap>,
     pub my_status: RwLock<UserStatus>,
@@ -127,11 +128,20 @@ impl AppState {
             db: RwLock::new(None),
             me: RwLock::new(None),
             ws: Mutex::new(None),
+            direct_sessions: DirectSessions::default(),
             encryption: RwLock::new(EncryptionMap::new()),
             my_status: RwLock::new(UserStatus::Online),
             ws_counter: AtomicU64::new(1),
             pending_lookups: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub async fn close_peer_p2p(&self, peer: i64) {
+        let mut ws = self.ws.lock().await;
+        if let Some(session) = ws.as_mut() {
+            session.cancel_lan_probe(|id| id == peer);
+        }
+        self.direct_sessions.close_matching(|id| id == peer).await;
     }
 
     pub async fn active_db(&self) -> Result<Arc<Database>, String> {
