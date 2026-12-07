@@ -31,6 +31,45 @@ pub struct LanProbe {
     pub signals: mpsc::Sender<(u64, P2pSignal)>,
 }
 
+#[derive(Default)]
+struct ProbeDiagnostics {
+    peer_signals: usize,
+    udp_sent: usize,
+    udp_send_errors: usize,
+    udp_received: usize,
+    candidate_datagrams: usize,
+    valid_packets: usize,
+}
+
+impl ProbeDiagnostics {
+    fn record_send(&mut self, mode: &str, result: std::io::Result<usize>) {
+        if result.is_ok() {
+            if self.udp_sent == 0 {
+                eprintln!("[p2p {mode}] udp=first_datagram_sent");
+            }
+            self.udp_sent += 1;
+        } else {
+            self.udp_send_errors += 1;
+        }
+    }
+
+    fn timeout_reason(&self, has_routes: bool) -> &'static str {
+        if self.peer_signals == 0 {
+            "no_peer_signal"
+        } else if !has_routes {
+            "no_usable_candidates"
+        } else if self.udp_sent == 0 && self.udp_send_errors > 0 {
+            "udp_send_failed"
+        } else if self.candidate_datagrams == 0 {
+            "no_udp_from_candidate"
+        } else if self.valid_packets == 0 {
+            "no_valid_probe"
+        } else {
+            "no_matching_ack"
+        }
+    }
+}
+
 pub async fn check_connection(
     local_ip: Ipv4Addr,
     peer: i64,
@@ -42,12 +81,30 @@ pub async fn check_connection(
     if stun_server.is_some() && protection.is_none() {
         return Err("Internet P2P checks require a chat pre-shared key".into());
     }
+    let mode = match (stun_server.is_some(), protection.is_some()) {
+        (true, _) => "internet",
+        (false, true) => "encrypted-lan",
+        (false, false) => "lan",
+    };
+    eprintln!("[p2p {mode}] check=started");
     let socket = UdpSocket::bind(SocketAddrV4::new(local_ip, 0))
         .await
         .map_err(|error| format!("Could not open a P2P socket: {error}"))?;
     let local_address = socket.local_addr().map_err(|error| error.to_string())?;
     let stun_candidate = match stun_server {
-        Some(server) => Some(stun::discover(&socket, server).await?),
+        Some(server) => {
+            eprintln!("[p2p {mode}] stun=started");
+            match stun::discover(&socket, server).await {
+                Ok(candidate) => {
+                    eprintln!("[p2p {mode}] stun=public_mapping_received");
+                    Some(candidate)
+                }
+                Err(error) => {
+                    eprintln!("[p2p {mode}] stun=failed reason={error}");
+                    return Err(error);
+                }
+            }
+        }
         None => None,
     };
     let candidates = if stun_candidate.is_some() {
@@ -72,6 +129,7 @@ pub async fn check_connection(
         signal: offer,
     })
     .map_err(|_| "Server connection closed".to_string())?;
+    eprintln!("[p2p {mode}] signal=offer_queued");
 
     let deadline = time::sleep(CHECK_TIMEOUT);
     tokio::pin!(deadline);
@@ -79,12 +137,23 @@ pub async fn check_connection(
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut routes = HashSet::new();
     let mut confirmed = false;
+    let mut diagnostics = ProbeDiagnostics::default();
     // An extra byte lets us reject oversized datagrams even when the OS truncates them.
     let mut buffer = [0; SECURE_PACKET_SIZE + 1];
 
     loop {
         tokio::select! {
             _ = &mut deadline => {
+                let result = if confirmed {
+                    "confirmed"
+                } else {
+                    diagnostics.timeout_reason(!routes.is_empty())
+                };
+                eprintln!(
+                    "[p2p {mode}] result={result} peer_signals={} routes={} udp_sent={} udp_send_errors={} udp_received={} candidate_datagrams={} valid_packets={}",
+                    diagnostics.peer_signals, routes.len(), diagnostics.udp_sent, diagnostics.udp_send_errors,
+                    diagnostics.udp_received, diagnostics.candidate_datagrams, diagnostics.valid_packets,
+                );
                 if confirmed {
                     return Ok(());
                 }
@@ -100,6 +169,10 @@ pub async fn check_connection(
                 let Some((from_session, signal)) = incoming else {
                     return Err("Server connection closed".into());
                 };
+                if diagnostics.peer_signals == 0 {
+                    eprintln!("[p2p {mode}] signal=peer_signal_received");
+                }
+                diagnostics.peer_signals += 1;
                 if signal.secure.unwrap_or(false) != protection.is_some() {
                     continue;
                 }
@@ -115,6 +188,9 @@ pub async fn check_connection(
                         && stun::is_public_candidate(remote) => routes.insert((remote.into(), remote_nonce)),
                     _ => false,
                 };
+                if added {
+                    eprintln!("[p2p {mode}] signal=routes_added routes={}", routes.len());
+                }
                 if added && signal.reply_to.is_none() {
                     let reply = P2pSignal {
                         attempt_id: signal.attempt_id,
@@ -130,7 +206,7 @@ pub async fn check_connection(
             _ = interval.tick(), if !confirmed => {
                 for &(address, nonce) in &routes {
                     let frame = encode_probe(protection.as_ref(), PROBE, nonce, challenge)?;
-                    let _ = socket.send_to(&frame, address).await;
+                    diagnostics.record_send(mode, socket.send_to(&frame, address).await);
                 }
             }
             result = socket.recv_from(&mut buffer) => {
@@ -140,17 +216,25 @@ pub async fn check_connection(
                     Err(error) if matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused) => continue,
                     Err(error) => return Err(format!("P2P socket error: {error}")),
                 };
+                diagnostics.udp_received += 1;
                 if !routes.iter().any(|(candidate, _)| *candidate == address) {
                     continue;
                 }
+                diagnostics.candidate_datagrams += 1;
                 let Some((kind, nonce, echo)) = decode_probe(protection.as_ref(), &buffer[..size]) else { continue };
-                if !routes.contains(&(address, nonce)) {
+                if !routes.contains(&(address, nonce)) || !matches!(kind, PROBE | ACK) {
                     continue;
                 }
+                diagnostics.valid_packets += 1;
                 if kind == PROBE {
                     let frame = encode_probe(protection.as_ref(), ACK, nonce, echo)?;
-                    let _ = socket.send_to(&frame, address).await;
+                    diagnostics.record_send(mode, socket.send_to(&frame, address).await);
                 } else if kind == ACK && echo == challenge && !confirmed {
+                    if protection.is_some() {
+                        eprintln!("[p2p {mode}] udp=authenticated_ack");
+                    } else {
+                        eprintln!("[p2p {mode}] udp=probe_ack");
+                    }
                     // Keep acknowledging the peer's probes briefly after our own reply arrives.
                     confirmed = true;
                     deadline.as_mut().reset(Instant::now() + REPLY_GRACE);
@@ -233,6 +317,28 @@ fn decode_packet(packet: &[u8]) -> Option<(u8, Nonce, Nonce)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_timeouts_identify_the_last_reached_stage() {
+        let mut diagnostics = ProbeDiagnostics::default();
+        assert_eq!(diagnostics.timeout_reason(false), "no_peer_signal");
+
+        diagnostics.peer_signals = 1;
+        assert_eq!(diagnostics.timeout_reason(false), "no_usable_candidates");
+
+        diagnostics.udp_send_errors = 1;
+        assert_eq!(diagnostics.timeout_reason(true), "udp_send_failed");
+
+        diagnostics.udp_sent = 1;
+        diagnostics.udp_received = 1;
+        assert_eq!(diagnostics.timeout_reason(true), "no_udp_from_candidate");
+
+        diagnostics.candidate_datagrams = 1;
+        assert_eq!(diagnostics.timeout_reason(true), "no_valid_probe");
+
+        diagnostics.valid_packets = 1;
+        assert_eq!(diagnostics.timeout_reason(true), "no_matching_ack");
+    }
 
     #[test]
     fn probe_frames_have_an_exact_format() {

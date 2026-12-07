@@ -74,9 +74,28 @@ devices from different networks, such as home Wi-Fi and a mobile hotspot.
 Set the same **Pre-shared key** and run **Check P2P over Internet** on both
 devices. A successful check shows `Direct P2P over Internet confirmed.`
 
-If the client shows `STUN did not respond over UDP`, check the configured
-STUN address and inbound UDP access. If STUN responds but the direct check
-times out, the NAT or firewall on either network may block the direct route.
+## Connection check logs
+
+Run both clients with `cargo tauri dev` and compare the `[p2p ...]` lines in
+their terminals. For the Internet check, `stun=public_mapping_received`
+confirms a usable STUN reply. `stun=failed` distinguishes a silent server,
+an invalid reply, and a reply without a usable public IPv4 mapping.
+
+`signal=offer_queued` records a locally queued offer.
+`signal=peer_signal_received` confirms this check received a peer signal.
+`udp=first_datagram_sent` records a successful local UDP send.
+`udp=authenticated_ack` confirms a matching encrypted reply. The plain LAN
+check logs `udp=probe_ack` instead.
+
+| Timeout result | What the client observed |
+| --- | --- |
+| `no_peer_signal` | No peer signal reached this check. |
+| `no_usable_candidates` | Peer signals arrived without adding a usable route. |
+| `udp_send_failed` | UDP send attempts all failed locally. |
+| `no_udp_from_candidate` | No datagram arrived from a candidate endpoint. Compare `udp_sent` and `udp_received` on both devices. |
+| `no_valid_probe` | UDP reached the client from a candidate, but every frame failed validation. For an encrypted check, verify the chat key on both devices. |
+| `no_matching_ack` | A valid frame arrived, but no acknowledgment matched this check's challenge. |
+
 
 These checks exchange UDP probe packets. Chat messages still travel over
 WebSocket.

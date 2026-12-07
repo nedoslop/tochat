@@ -21,6 +21,7 @@ pub(super) async fn discover(
         .map_err(|error| format!("Could not start STUN transaction: {error}"))?;
     let request = binding_request(transaction_id);
     let mut buffer = [0; RESPONSE_LIMIT + 1];
+    let mut received_from_server = false;
 
     for delay_ms in [500, 1000] {
         socket
@@ -30,7 +31,11 @@ pub(super) async fn discover(
         let response = time::timeout(Duration::from_millis(delay_ms), async {
             loop {
                 let (size, source) = socket.recv_from(&mut buffer).await?;
-                if size > RESPONSE_LIMIT || source != SocketAddr::V4(server) {
+                if source != SocketAddr::V4(server) {
+                    continue;
+                }
+                received_from_server = true;
+                if size > RESPONSE_LIMIT {
                     continue;
                 }
                 if let Some(address) = binding_response(&buffer[..size], transaction_id) {
@@ -48,7 +53,11 @@ pub(super) async fn discover(
             return Err("STUN did not report a public IPv4 address".into());
         }
     }
-    Err("STUN did not respond over UDP".into())
+    if received_from_server {
+        Err("STUN sent no valid binding response over UDP".into())
+    } else {
+        Err("STUN did not respond over UDP".into())
+    }
 }
 
 pub(super) fn is_public_candidate(address: SocketAddrV4) -> bool {
@@ -104,6 +113,34 @@ fn binding_response(packet: &[u8], transaction_id: [u8; 12]) -> Option<SocketAdd
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn discovery_distinguishes_silence_from_an_invalid_reply() {
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let SocketAddr::V4(server_address) = server.local_addr().unwrap() else {
+            unreachable!();
+        };
+        assert_eq!(
+            discover(&client, server_address).await.unwrap_err(),
+            "STUN did not respond over UDP",
+        );
+
+        // Clear requests from the silent check before testing a new transaction.
+        let mut request = [0; HEADER_SIZE];
+        while server.try_recv(&mut request).is_ok() {}
+        let reply = async {
+            loop {
+                let (_, from) = server.recv_from(&mut request).await.unwrap();
+                server.send_to(b"invalid STUN reply", from).await.unwrap();
+            }
+        };
+        let error = tokio::select! {
+            result = discover(&client, server_address) => result.unwrap_err(),
+            _ = reply => unreachable!(),
+        };
+        assert_eq!(error, "STUN sent no valid binding response over UDP");
+    }
 
     #[test]
     fn decodes_the_rfc_5769_ipv4_response() {
