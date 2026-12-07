@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde::Serialize;
 use serde_json::json;
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{mpsc, oneshot};
 
@@ -214,9 +214,27 @@ pub async fn check_lan_connection(
     };
     session.lan_probe = None;
     if let Some(transport) = transport {
-        state.direct_sessions.start(peer, transport).await;
+        let app = state.app.clone();
+        state
+            .direct_sessions
+            .start(peer, transport, move |text| {
+                let _ = app.emit("direct-test-text", json!({ "peer": peer, "text": text }));
+            })
+            .await;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn send_direct_test_text(
+    peer: i64,
+    text: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    if !cfg!(debug_assertions) {
+        return Err("Direct test text is available in development builds".into());
+    }
+    state.direct_sessions.send_test_text(peer, text).await
 }
 
 fn kind_from_str(s: &str) -> MessageKind {

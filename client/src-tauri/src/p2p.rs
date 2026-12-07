@@ -1,6 +1,7 @@
 mod direct;
 mod secure;
 mod stun;
+mod text;
 
 use std::collections::HashSet;
 use std::io::ErrorKind;
@@ -159,6 +160,7 @@ pub async fn check_connection(
                 if let Some((address, attempt)) = confirmed_route {
                     return Ok(protection.map(|cipher| DirectTransport::new(
                         socket, address, attempt, routes, cipher,
+                        stun_candidate.is_none() && cfg!(debug_assertions),
                     )));
                 }
                 if stun_candidate.is_some() {

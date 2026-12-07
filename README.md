@@ -110,3 +110,15 @@ closes the local session. Watch for `session=closed` in the logs.
 
 These sessions carry connectivity checks and heartbeats. Chat messages
 still travel over WebSocket.
+
+## Direct test text on LAN
+
+Start both clients with `cargo tauri dev` and use the encrypted LAN check
+with the same chat key. Wait for `[p2p direct] ... text=ready` in both terminals.
+Open the chat menu and choose **Send direct test text…**. Enter a short
+message (up to 512 UTF-8 bytes). The sender reports that the text was queued.
+The recipient sees **Direct test text** with the text in the open chat.
+
+This development check uses KCP over the authenticated LAN socket. The data
+and KCP acknowledgments are encrypted with keys derived from the chat key.
+Test text appears in a toast and is omitted from chat history.

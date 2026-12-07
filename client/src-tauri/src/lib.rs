@@ -42,6 +42,7 @@ pub fn run() {
             commands::check_notifications_enabled,
             commands::send_p2p_signal,
             commands::check_lan_connection,
+            commands::send_direct_test_text,
             commands::send_message,
             commands::send_media,
             commands::edit_message,

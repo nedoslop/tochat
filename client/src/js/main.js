@@ -1,6 +1,7 @@
 import { invoke } from "./api.js";
 import { state, NOTES_PEER, persistMyStatus } from "./state.js";
 import { toast } from "./utils.js";
+import { showPrompt } from "./dialog.js";
 import {
   register,
   login,
@@ -142,9 +143,12 @@ async function saveProfile() {
 
 // ---------- boot ----------
 
-async function installContextMenuGuard() {
+let allowDirectTextTest = false;
+
+async function configureBuildUi() {
   try {
     const isRelease = await invoke("is_release");
+    allowDirectTextTest = !isRelease;
     if (isRelease)
       document.addEventListener("contextmenu", (e) => e.preventDefault());
   } catch (_) {}
@@ -330,7 +334,7 @@ async function init() {
   document.getElementById("theme-btn").onclick = cycleTheme;
   document.getElementById("theme-btn-login").onclick = cycleTheme;
 
-  await installContextMenuGuard();
+  await configureBuildUi();
   installShortcutGuard();
 
   document.getElementById("register-btn").onclick = register;
@@ -446,6 +450,8 @@ async function init() {
     document.getElementById("check-lan-btn").hidden = hideP2pChecks;
     document.getElementById("check-encrypted-lan-btn").hidden = hideP2pChecks;
     document.getElementById("check-internet-p2p-btn").hidden = hideP2pChecks;
+    document.getElementById("send-direct-test-text-btn").hidden =
+      hideP2pChecks || !allowDirectTextTest;
     m.hidden = !wasHidden;
   };
   const checkP2p = async (ev) => {
@@ -473,6 +479,24 @@ async function init() {
   document.getElementById("check-lan-btn").onclick = checkP2p;
   document.getElementById("check-encrypted-lan-btn").onclick = checkP2p;
   document.getElementById("check-internet-p2p-btn").onclick = checkP2p;
+  document.getElementById("send-direct-test-text-btn").onclick = async () => {
+    closeAllMenus();
+    const peer = state.currentPeer;
+    if (!allowDirectTextTest || peer === null || peer === NOTES_PEER || state.blocked.has(peer)) {
+      return;
+    }
+    const text = await showPrompt("Run the encrypted LAN check on both devices first.", {
+      title: "Send direct test text",
+      okText: "Send",
+    });
+    if (text === null || state.currentPeer !== peer || state.blocked.has(peer)) return;
+    try {
+      await invoke("send_direct_test_text", { peer, text });
+      toast("Direct test text queued. Check the other device.");
+    } catch (e) {
+      toast("Direct test text: " + e);
+    }
+  };
   document.getElementById("clear-chat-btn").onclick = () => {
     closeAllMenus();
     clearChat();

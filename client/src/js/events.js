@@ -84,6 +84,11 @@ async function windowIsFocused() {
 }
 
 export async function setupEvents() {
+  await listen("direct-test-text", ({ payload }) => {
+    if (state.currentPeer === payload.peer && !state.blocked.has(payload.peer)) {
+      toast("Direct test text: " + payload.text, 10000);
+    }
+  });
   await setupAudioEvents();
 
   await listen("auth-ok", async (e) => {
