@@ -6,6 +6,7 @@ import {
   register,
   login,
   send,
+  retryTextMessage,
   logout,
   reloadUI,
   deleteAccount,
@@ -630,6 +631,7 @@ async function init() {
     const id = msgEl.dataset.id;
     if (btn.dataset.act === "edit") editMessage(id);
     else if (btn.dataset.act === "del") deleteMessage(id);
+    else if (btn.dataset.act === "retry") retryTextMessage(id);
   });
 
   document.getElementById("pending-list").addEventListener("click", (e) => {

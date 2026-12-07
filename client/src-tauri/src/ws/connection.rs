@@ -7,7 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::json;
 use tauri::Emitter;
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::{self, Instant};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
@@ -263,6 +263,7 @@ fn install_socket(
     }
     let writer = tokio::spawn(async move {
         let mut ping = time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
+        ping.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
             let frame = tokio::select! {
                 Some(payload) = pong_rx.recv() => Message::Pong(payload.into()),
@@ -301,6 +302,7 @@ fn install_socket(
     let reader_state = state.clone();
     let reader = tokio::spawn(async move {
         let mut closed_by_server = false;
+        let mut initial_status = resume_status;
         // A dead route may leave the TCP socket open. Require periodic traffic,
         // usually the server's reply to our WebSocket ping.
         loop {
@@ -313,6 +315,13 @@ fn install_socket(
             match message {
                 Message::Text(payload) => {
                     if let Ok(msg) = serde_json::from_str::<ServerMsg>(&payload) {
+                        // The server queues its initial status before handling
+                        // the status we just restored on this connection.
+                        if matches!(&msg, ServerMsg::StatusUpdate { user_id, .. } if *user_id == login.user_id)
+                            && initial_status.take().is_some()
+                        {
+                            continue;
+                        }
                         closed_by_server = matches!(msg, ServerMsg::Close { .. });
                         handle_server_msg(&reader_state, msg, id, login.id).await;
                         if closed_by_server {
@@ -365,51 +374,62 @@ fn install_socket(
 }
 
 async fn reconnect(state: &Arc<AppState>, login: Arc<Login>) {
-    let mut current = state.login_id.subscribe();
+    let Some(result) =
+        wait_for_reconnect(&login.credentials, login.id, state.login_id.subscribe()).await
+    else {
+        return;
+    };
+    let _lifecycle = state.login_lifecycle.lock().await;
+    if *state.login_id.borrow() != login.id {
+        return;
+    }
+    match result {
+        Ok(connection)
+            if connection.user_id == login.user_id && connection.username == login.username =>
+        {
+            let status = *state.my_status.read().await;
+            let mut ws = state.ws.lock().await;
+            if ws.is_none() {
+                let id = state.ws_counter.fetch_add(1, Ordering::Relaxed);
+                *ws = Some(install_socket(state, login, connection, id, Some(status)));
+            }
+        }
+        // A different account on a restarted server must never inherit the
+        // previous account's database or direct sessions.
+        _ => {
+            state.direct_sessions.close_matching(|_| true).await;
+            let _ = state.app.emit(
+                "session-closed",
+                json!({
+                    "session_id": login.id,
+                    "reason": "sign_in_required",
+                }),
+            );
+        }
+    }
+}
+
+async fn wait_for_reconnect(
+    credentials: &Credentials,
+    id: u64,
+    mut current: watch::Receiver<u64>,
+) -> Option<Result<Authenticated, ConnectError>> {
     let mut wait = FIRST_RETRY;
     loop {
-        if *current.borrow_and_update() != login.id {
-            return;
+        if *current.borrow_and_update() != id {
+            return None;
         }
         let attempt = async {
             time::sleep(wait).await;
-            authenticate(&login.credentials).await
+            authenticate(credentials).await
         };
         let result = tokio::select! {
-            _ = current.changed() => return,
+            _ = current.changed() => return None,
             result = attempt => result,
         };
         match result {
-            Ok(connection)
-                if connection.user_id == login.user_id && connection.username == login.username =>
-            {
-                let _lifecycle = state.login_lifecycle.lock().await;
-                if *state.login_id.borrow() != login.id {
-                    return;
-                }
-                let status = *state.my_status.read().await;
-                let mut ws = state.ws.lock().await;
-                if ws.is_none() {
-                    let id = state.ws_counter.fetch_add(1, Ordering::Relaxed);
-                    *ws = Some(install_socket(state, login, connection, id, Some(status)));
-                }
-                return;
-            }
-            Ok(_) | Err(ConnectError::Rejected) => {
-                let _lifecycle = state.login_lifecycle.lock().await;
-                if *state.login_id.borrow() == login.id {
-                    state.direct_sessions.close_matching(|_| true).await;
-                    let _ = state.app.emit(
-                        "session-closed",
-                        json!({
-                            "session_id": login.id,
-                            "reason": "sign_in_required",
-                        }),
-                    );
-                }
-                return;
-            }
             Err(ConnectError::Unavailable(_)) => wait = (wait * 2).min(MAX_RETRY),
+            other => return Some(other),
         }
     }
 }
@@ -424,5 +444,70 @@ fn to_ws_url(base: &str) -> Result<String, String> {
         Ok(format!("{trimmed}/login"))
     } else {
         Err(format!("unsupported scheme in base url: {base}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn reconnect_retries_and_accepts_a_server_without_p2p() {
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+        let credentials = Credentials {
+            url: format!("ws://{address}/login"),
+            authorization: HeaderValue::from_static("test:test"),
+        };
+        let (_login, current) = watch::channel(7);
+        let existing_server_comes_back = async {
+            time::sleep(FIRST_RETRY + Duration::from_millis(100)).await;
+            let listener = TcpListener::bind(address).await.unwrap();
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            socket
+                .send(Message::Text(
+                    json!({
+                        "type": "auth_ok", "user_id": 42, "username": "test", "last_seen": 0,
+                    })
+                    .to_string()
+                    .into(),
+                ))
+                .await
+                .unwrap();
+            socket
+        };
+        let (result, _server) = time::timeout(Duration::from_secs(8), async {
+            tokio::join!(
+                wait_for_reconnect(&credentials, 7, current),
+                existing_server_comes_back
+            )
+        })
+        .await
+        .unwrap();
+        let connection = result.unwrap().map_err(ConnectError::message).unwrap();
+        assert_eq!(connection.user_id, 42);
+        assert_eq!(connection.p2p_version, None);
+    }
+
+    #[tokio::test]
+    async fn explicit_logout_cancels_the_reconnect_delay() {
+        let credentials = Credentials {
+            url: "ws://127.0.0.1:1/login".into(),
+            authorization: HeaderValue::from_static("test:test"),
+        };
+        let (login, current) = watch::channel(7);
+        let logout = async {
+            time::sleep(Duration::from_millis(25)).await;
+            login.send_replace(0);
+        };
+        let (result, ()) = time::timeout(Duration::from_millis(500), async {
+            tokio::join!(wait_for_reconnect(&credentials, 7, current), logout)
+        })
+        .await
+        .unwrap();
+        assert!(result.is_none());
     }
 }

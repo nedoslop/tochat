@@ -556,6 +556,15 @@ export async function setupEvents() {
 
   await listen("direct-peers-changed", () => void refreshOfflineDirectPeers());
 
+  await listen("direct-delivery-confirmed", ({ payload }) => {
+    if (state.sessionId !== payload.session_id) return;
+    const message = state.msgCache[payload.peer]?.find((item) => item.id === payload.id);
+    if (message?.direct_pending) {
+      message.direct_pending = false;
+      if (state.currentPeer === payload.peer) renderMessages();
+    }
+  });
+
   // Recover read-marking whenever the user returns to the window/tab.
   // These are the safety net for the one-shot focus check at sync time.
   const recheckRead = () => {

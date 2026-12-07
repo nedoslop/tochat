@@ -45,6 +45,7 @@ pub fn run() {
             commands::check_lan_connection,
             commands::send_direct_test_text,
             commands::send_message,
+            commands::retry_text_message,
             commands::send_media,
             commands::edit_message,
             commands::delete_message,

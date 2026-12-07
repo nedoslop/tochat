@@ -157,8 +157,29 @@ should see each message once, and the sender should see **Delivered directly.**
 
 Choose **Log out** on one device. It should return to login. The other
 device should keep its local chat history and show **Server disconnected**
-when the direct session expires. Restarting the server and restoring its
-connection are covered by the next stage.
+when the direct session expires.
+
+## Reconnect and retry
+
+For the reconnect test, keep both clients signed in and restart the local
+server with its original database. The clients retry in the background,
+with delays increasing from 1 to 20 seconds. Wait for **Server reconnected.**
+and confirm the open chat and its history are still visible. A live direct
+session remains the preferred route for new text. Older clients and
+connections without a ready direct session use WebSocket for new messages.
+Confirmed direct messages remain in local history and are skipped for retry.
+
+An outgoing message with an unconfirmed direct delivery retains its original
+ID. Choose **Retry delivery** (↻) on that message. A ready direct session can
+confirm it after storage. Otherwise the same ID is queued for WebSocket
+relay and remains unconfirmed. Updated receivers keep a single history row
+and preserve later edits when receiving a duplicate.
+
+To check a lost network, disconnect one client, wait for its direct link to
+expire, and restore the network. The server connection should recover.
+To check blocking, block the peer while connected to the server. The local
+direct session closes and WebSocket traffic is subject to the server's block
+rules. Unblocking allows a fresh direct connection check.
 
 ## Release preparation
 

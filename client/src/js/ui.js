@@ -353,9 +353,15 @@ export function updateReadIndicators(peer) {
       `.msg[data-id="${cssEscape(m.id)}"] .msg-time`,
     );
     if (!node) continue;
-    const label = formatTime(m.ts) + (m.read ? "  ✓✓" : "  ✓");
+    const label = outgoingTimeLabel(m);
     if (node.textContent !== label) node.textContent = label;
   }
+}
+
+function outgoingTimeLabel(message) {
+  const time = formatTime(message.ts);
+  if (message.direct_pending) return time + " · Unconfirmed";
+  return time + (message.read ? "  ✓✓" : "  ✓");
 }
 
 function emptyState(icon, title, sub) {
@@ -495,9 +501,9 @@ function messageEl(m, peer, isFresh = false) {
 
   const time = document.createElement("div");
   time.className = "msg-time";
-  let label = formatTime(m.ts);
-  if (m.direction === "out" && !deleted) label += m.read ? "  ✓✓" : "  ✓";
-  time.textContent = label;
+  time.textContent = m.direction === "out" && !deleted
+    ? outgoingTimeLabel(m)
+    : formatTime(m.ts);
 
   div.appendChild(body);
   div.appendChild(time);
@@ -505,6 +511,13 @@ function messageEl(m, peer, isFresh = false) {
   if (m.direction === "out" && !deleted) {
     const actions = document.createElement("div");
     actions.className = "msg-actions";
+    if (m.direct_pending && !state.blocked.has(state.currentPeer)) {
+      const retryBtn = document.createElement("button");
+      retryBtn.dataset.act = "retry";
+      retryBtn.title = "Retry delivery";
+      retryBtn.textContent = "↻";
+      actions.appendChild(retryBtn);
+    }
     if (m.kind === "text" || !m.kind) {
       const editBtn = document.createElement("button");
       editBtn.dataset.act = "edit";

@@ -249,6 +249,16 @@ function mergeSent(peerId, msg) {
 
 let sendingText = false;
 
+function showDirectDelivery(msg) {
+  if (msg.direct_delivery === "confirmed") {
+    toast("Delivered directly.");
+  } else if (msg.direct_delivery === "unconfirmed") {
+    toast("Direct delivery could not be confirmed.");
+  } else if (msg.direct_delivery === "relayed") {
+    toast("Queued for server relay. Delivery is unconfirmed.");
+  }
+}
+
 export async function send() {
   if (state.currentPeer === null || sendingText) return;
   if (state.blocked.has(state.currentPeer)) {
@@ -281,14 +291,33 @@ export async function send() {
     renderSidebar();
     if (state.currentPeer === peer) {
       renderMessages();
-      if (msg.direct_delivery === "confirmed") {
-        toast("Delivered directly.");
-      } else if (msg.direct_delivery === "unconfirmed") {
-        toast("Direct delivery could not be confirmed.");
-      }
+      showDirectDelivery(msg);
     }
   } catch (e) {
     if (state.sessionId === sessionId) toast("Send error: " + e);
+  } finally {
+    sendingText = false;
+    sendButton.disabled = false;
+  }
+}
+
+export async function retryTextMessage(id) {
+  const peer = state.currentPeer;
+  if (sendingText || !Number.isInteger(peer) || peer <= 0 || state.blocked.has(peer)) return;
+  const sessionId = state.sessionId;
+  const sendButton = document.getElementById("send-btn");
+  sendingText = true;
+  sendButton.disabled = true;
+  try {
+    const msg = await invoke("retry_text_message", { peer, id });
+    if (state.sessionId !== sessionId) return;
+    mergeSent(peer, msg);
+    if (state.currentPeer === peer) {
+      renderMessages();
+      showDirectDelivery(msg);
+    }
+  } catch (e) {
+    if (state.sessionId === sessionId) toast("Retry error: " + e);
   } finally {
     sendingText = false;
     sendButton.disabled = false;

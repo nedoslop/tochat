@@ -8,7 +8,7 @@ use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::crypto::{decode_psk, validate_secret, EncryptionConfig, EncryptionMethod};
-use crate::db::LocalMsg;
+use crate::db::{Database, LocalMsg};
 use crate::p2p::{
     check_connection, DirectMessage, DirectSender, LanProbe, SecureLanProbe, TextFrame,
 };
@@ -222,6 +222,7 @@ pub async fn check_lan_connection(
     if let Some(transport) = transport {
         let db = state.active_db().await?;
         let app_state = Arc::downgrade(state.inner());
+        let login_id = *state.login_id.borrow();
         state
             .direct_sessions
             .start(peer, transport, move |frame| {
@@ -250,11 +251,14 @@ pub async fn check_lan_connection(
                         }
                         TextFrame::Receipt { id } => {
                             if matches!(db.clear_direct_pending(peer, &id).await, Ok(true)) {
-                                let _ = state.app.emit("direct-delivery-confirmed", json!({
-                                    "session_id": *state.login_id.borrow(),
-                                    "peer": peer,
-                                    "id": id,
-                                }));
+                                let _ = state.app.emit(
+                                    "direct-delivery-confirmed",
+                                    json!({
+                                        "session_id": login_id,
+                                        "peer": peer,
+                                        "id": id,
+                                    }),
+                                );
                             }
                             true
                         }
@@ -301,59 +305,123 @@ pub async fn send_message(
     state: State<'_, Arc<AppState>>,
 ) -> Result<TextSendResult, String> {
     if to > 0 && DirectMessage::supports(&text) {
-        let db = state.active_db().await?;
+        let lifecycle = state.login_lifecycle.lock().await;
         if let Some(sender) = state.direct_sessions.message_sender(to).await {
-            let message = LocalMsg::new_text(random_id(), now_ms(), "out", text);
-            let inserted = db.store_direct_text(to, &message).await?;
-            let queued = sender
-                .queue_message(DirectMessage {
-                    id: message.id.clone(),
-                    ts: message.ts,
-                    text: message.payload.clone(),
-                })
-                .await;
-            let direct_delivery = if let Some(receipt) = queued {
-                // Once admitted to KCP, only the matching application receipt
-                // confirms persistence. Do not send an ambiguous delivery again over WS.
-                let outcome = tokio::time::timeout(Duration::from_secs(8), receipt).await;
-                Some(if matches!(outcome, Ok(Ok(()))) {
-                    DirectDelivery::Confirmed
-                } else {
-                    DirectDelivery::Unconfirmed
-                })
-            } else {
-                if let Err(error) = send_outgoing(
-                    &state,
-                    to,
-                    &message.id,
-                    message.ts,
-                    message.edit_ts,
-                    MessageKind::Text,
-                    &message.payload,
-                    false,
-                )
-                .await
-                {
-                    if inserted {
-                        db.discard_unsent_text(to, &message).await;
-                    }
-                    return Err(error);
-                }
-                None
-            };
-            // A read receipt can arrive on WebSocket while this call is
-            // waiting for the direct delivery receipt.
-            let message = db.get_message(to, &message.id).await.unwrap_or(message);
-            return Ok(TextSendResult {
-                message,
-                direct_delivery,
-            });
+            let login_id = *state.login_id.borrow();
+            let db = state.active_db().await?;
+            let mut message = LocalMsg::new_text(random_id(), now_ms(), "out", text);
+            message.direct_pending = true;
+            if !db.store_direct_text(to, &message).await? {
+                return Err("Message ID conflicts with existing history".into());
+            }
+            drop(lifecycle);
+            return send_saved_text(&state, &db, login_id, to, message, Some(sender), false).await;
         }
     }
     let message = send_media(to, "text".into(), text, state).await?;
     Ok(TextSendResult {
         message,
         direct_delivery: None,
+    })
+}
+
+#[tauri::command]
+pub async fn retry_text_message(
+    peer: i64,
+    id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<TextSendResult, String> {
+    let lifecycle = state.login_lifecycle.lock().await;
+    let login_id = *state.login_id.borrow();
+    let db = state.active_db().await?;
+    let message = db
+        .get_message(peer, &id)
+        .await
+        .filter(|message| {
+            peer > 0
+                && message.direction == "out"
+                && message.kind == "text"
+                && message.direct_pending
+                && message.ts == message.edit_ts
+                && DirectMessage::supports(&message.payload)
+        })
+        .ok_or("This message has no pending direct delivery")?;
+    let sender = state.direct_sessions.message_sender(peer).await;
+    drop(lifecycle);
+    send_saved_text(&state, &db, login_id, peer, message, sender, true).await
+}
+
+async fn send_saved_text(
+    state: &AppState,
+    db: &Database,
+    login_id: u64,
+    peer: i64,
+    message: LocalMsg,
+    sender: Option<DirectSender>,
+    retry: bool,
+) -> Result<TextSendResult, String> {
+    let receipt = match sender {
+        Some(sender) => {
+            sender
+                .queue_message(DirectMessage {
+                    id: message.id.clone(),
+                    ts: message.ts,
+                    text: message.payload.clone(),
+                })
+                .await
+        }
+        None => None,
+    };
+    let direct_delivery = if let Some(receipt) = receipt {
+        // A timeout is ambiguous. Keep the original ID and let the user
+        // choose whether to retry rather than sending another copy here.
+        Some(
+            if matches!(
+                tokio::time::timeout(Duration::from_secs(8), receipt).await,
+                Ok(Ok(()))
+            ) {
+                DirectDelivery::Confirmed
+            } else {
+                DirectDelivery::Unconfirmed
+            },
+        )
+    } else {
+        let _lifecycle = state.login_lifecycle.lock().await;
+        let relayed = if *state.login_id.borrow() != login_id {
+            Err("Login changed while sending the message".into())
+        } else {
+            send_outgoing(
+                state,
+                peer,
+                &message.id,
+                message.ts,
+                message.edit_ts,
+                MessageKind::Text,
+                &message.payload,
+                false,
+            )
+            .await
+        };
+        if let Err(error) = relayed {
+            if !retry {
+                db.discard_unsent_text(peer, &message).await;
+            }
+            return Err(error);
+        }
+        if retry {
+            // The server can relay this ID to old clients but has no delivery receipt.
+            Some(DirectDelivery::Relayed)
+        } else {
+            db.clear_direct_pending(peer, &message.id)
+                .await
+                .map_err(|error| error.to_string())?;
+            None
+        }
+    };
+    let message = db.get_message(peer, &message.id).await.unwrap_or(message);
+    Ok(TextSendResult {
+        message,
+        direct_delivery,
     })
 }
 
@@ -370,6 +438,7 @@ pub struct TextSendResult {
 enum DirectDelivery {
     Confirmed,
     Unconfirmed,
+    Relayed,
 }
 
 #[tauri::command]
@@ -419,6 +488,7 @@ pub async fn send_media(
             payload,
             plaintext: true,
             read: true,
+            direct_pending: false,
         });
     }
     let id = random_id();
@@ -433,6 +503,7 @@ pub async fn send_media(
         payload,
         plaintext: true,
         read: false,
+        direct_pending: false,
     })
 }
 
@@ -488,6 +559,7 @@ pub async fn edit_message(
             payload: text,
             plaintext: true,
             read: true,
+            direct_pending: false,
         });
     }
     send_outgoing(&state, peer, &id, ts, edit_ts, k, &text, true).await?;
@@ -500,6 +572,7 @@ pub async fn edit_message(
         payload: text,
         plaintext: true,
         read,
+        direct_pending: false,
     })
 }
 
@@ -550,6 +623,7 @@ pub async fn delete_message(
             payload: String::new(),
             plaintext: true,
             read: true,
+            direct_pending: false,
         });
     }
     send_outgoing(&state, peer, &id, ts, edit_ts, k, "", true).await?;
@@ -562,12 +636,13 @@ pub async fn delete_message(
         payload: String::new(),
         plaintext: true,
         read,
+        direct_pending: false,
     })
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn send_outgoing(
-    state: &Arc<AppState>,
+    state: &AppState,
     to: i64,
     id: &str,
     ts: i64,
@@ -577,13 +652,7 @@ async fn send_outgoing(
     is_edit: bool,
 ) -> Result<(), String> {
     let db = state.active_db().await?;
-    let tx = {
-        let ws = state.ws.lock().await;
-        ws.as_ref()
-            .filter(|session| !session.tx.is_closed())
-            .map(|session| session.tx.clone())
-            .ok_or_else(|| "Server disconnected".to_string())?
-    };
+    let tx = server_sender(state).await?;
     let wire_payload = state.encrypt_for_wire(to, plaintext).await?;
     db.upsert_message(
         to,
@@ -616,7 +685,20 @@ async fn send_outgoing(
         }
     };
     tx.send(msg).map_err(|_| "connection closed".to_string())?;
+    if is_edit {
+        db.clear_direct_pending(to, id)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
     Ok(())
+}
+
+async fn server_sender(state: &AppState) -> Result<mpsc::UnboundedSender<ClientMsg>, String> {
+    let ws = state.ws.lock().await;
+    ws.as_ref()
+        .filter(|session| !session.tx.is_closed())
+        .map(|session| session.tx.clone())
+        .ok_or_else(|| "Server disconnected".to_string())
 }
 
 #[tauri::command]
@@ -770,12 +852,10 @@ pub async fn leave_chat(peer: i64, state: State<'_, Arc<AppState>>) -> Result<()
 
 #[tauri::command]
 pub async fn block_user(user_id: i64, state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    let tx = server_sender(&state).await?;
     state.close_peer_p2p(user_id).await;
-    let tx = { state.ws.lock().await.as_ref().map(|s| s.tx.clone()) };
-    if let Some(tx) = tx {
-        let _ = tx.send(ClientMsg::BlockUser { user_id });
-    }
-    Ok(())
+    tx.send(ClientMsg::BlockUser { user_id })
+        .map_err(|_| "Server disconnected".into())
 }
 
 #[tauri::command]
@@ -792,11 +872,10 @@ pub async fn check_notifications_enabled(state: State<'_, Arc<AppState>>) -> Res
 
 #[tauri::command]
 pub async fn unblock_user(user_id: i64, state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let tx = { state.ws.lock().await.as_ref().map(|s| s.tx.clone()) };
-    if let Some(tx) = tx {
-        let _ = tx.send(ClientMsg::UnblockUser { user_id });
-    }
-    Ok(())
+    server_sender(&state)
+        .await?
+        .send(ClientMsg::UnblockUser { user_id })
+        .map_err(|_| "Server disconnected".into())
 }
 
 #[tauri::command]

@@ -81,10 +81,11 @@ const UPSERT_SQL: &str = "INSERT INTO messages
         payload   = excluded.payload,
         plaintext = excluded.plaintext,
         read      = MAX(messages.read, excluded.read)
-    WHERE NOT ?10 OR (
-        messages.direction = 'in' AND (
+    WHERE ?10 = 0 OR (
+        messages.direction = excluded.direction AND (
             excluded.edit_ts > messages.edit_ts OR (
-                excluded.edit_ts = messages.edit_ts AND excluded.plaintext > messages.plaintext
+                excluded.edit_ts = messages.edit_ts
+                AND (?10 = 2 OR excluded.plaintext > messages.plaintext)
             )
         )
     )";
@@ -152,7 +153,9 @@ impl Database {
             |row| row.get(0),
         )?;
         if !has_direct_pending {
-            migration.execute_batch("ALTER TABLE messages ADD COLUMN direct_pending INTEGER NOT NULL DEFAULT 0")?;
+            migration.execute_batch(
+                "ALTER TABLE messages ADD COLUMN direct_pending INTEGER NOT NULL DEFAULT 0",
+            )?;
         }
         migration.commit()?;
         Ok(Self {
@@ -300,15 +303,28 @@ impl Database {
         }
     }
 
-    pub async fn store_relay_message(&self, peer: i64, message: &LocalMsg) -> rusqlite::Result<bool> {
+    pub async fn store_relay_message(
+        &self,
+        peer: i64,
+        message: &LocalMsg,
+    ) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().await;
         conn.execute(
             UPSERT_SQL,
             params![
-                peer, message.id, message.direction, message.ts, message.edit_ts,
-                message.kind, message.payload, message.plaintext, message.read, true,
+                peer,
+                message.id,
+                message.direction,
+                message.ts,
+                message.edit_ts,
+                message.kind,
+                message.payload,
+                message.plaintext,
+                message.read,
+                true,
             ],
-        ).map(|changed| changed != 0)
+        )
+        .map(|changed| changed != 0)
     }
 
     pub async fn clear_direct_pending(&self, peer: i64, id: &str) -> rusqlite::Result<bool> {
@@ -317,7 +333,8 @@ impl Database {
             "UPDATE messages SET direct_pending = 0
              WHERE peer_id = ?1 AND id = ?2 AND direction = 'out' AND direct_pending = 1",
             params![peer, id],
-        ).map(|changed| changed != 0)
+        )
+        .map(|changed| changed != 0)
     }
 
     pub async fn discard_unsent_text(&self, peer: i64, message: &LocalMsg) {
@@ -357,7 +374,7 @@ impl Database {
                     r.payload,
                     r.plaintext as i64,
                     r.read as i64,
-                    false,
+                    2, // History may refresh equal versions but must keep newer local edits.
                 ]);
             }
         }
@@ -569,6 +586,59 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retry_over_relay_keeps_one_row_and_preserves_a_newer_edit() {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        let mut message = LocalMsg::new_text("message-id".into(), 100, "in", "original".into());
+        assert!(db.store_direct_text(7, &message).await.unwrap());
+        assert!(!db.store_relay_message(7, &message).await.unwrap());
+        message.payload = "edited".into();
+        message.edit_ts = 110;
+        assert!(db.store_relay_message(7, &message).await.unwrap());
+        message.payload = "original".into();
+        message.edit_ts = 100;
+        assert!(!db.store_relay_message(7, &message).await.unwrap());
+        db.upsert_many(&[MsgRow {
+            peer_id: 7,
+            id: message.id,
+            direction: message.direction,
+            ts: message.ts,
+            edit_ts: message.edit_ts,
+            kind: message.kind,
+            payload: message.payload,
+            plaintext: message.plaintext,
+            read: message.read,
+        }])
+        .await;
+        let history = db.get_messages(7, None, None).await;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].payload, "edited");
+    }
+
+    #[tokio::test]
+    async fn pending_direct_delivery_is_loaded_until_confirmed() {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        let mut message = LocalMsg::new_text("pending-id".into(), 100, "out", "original".into());
+        message.direct_pending = true;
+        assert!(db.store_direct_text(7, &message).await.unwrap());
+        db.upsert_message(
+            7,
+            &message.id,
+            "out",
+            100,
+            100,
+            "text",
+            "original",
+            true,
+            false,
+        )
+        .await;
+        assert!(db.get_messages(7, None, None).await[0].direct_pending);
+        assert!(db.clear_direct_pending(7, &message.id).await.unwrap());
+        assert!(!db.get_messages(7, None, None).await[0].direct_pending);
+        assert!(!db.clear_direct_pending(7, &message.id).await.unwrap());
+    }
 
     fn temp_db(name: &str) -> (Database, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!(

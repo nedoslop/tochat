@@ -1,4 +1,4 @@
-use crate::db::{Database, LocalMsg, MsgRow};
+use crate::db::{LocalMsg, MsgRow};
 use crate::protocol::{ClientMsg, ServerMsg, StoredMsg, UserStatus};
 use crate::sound::play_notification_chirp;
 use crate::state::AppState;
@@ -276,35 +276,23 @@ async fn handle_incoming(
     payload: String,
 ) {
     let (stored, is_plaintext) = state.decode_from_wire(from, &payload).await;
+    let message = LocalMsg {
+        id,
+        ts,
+        edit_ts,
+        kind,
+        payload: stored,
+        direction: "in".into(),
+        plaintext: is_plaintext,
+        read: false,
+        direct_pending: false,
+    };
     if let Ok(db) = state.active_db().await {
-        db.upsert_message(
-            from,
-            &id,
-            "in",
-            ts,
-            edit_ts,
-            &kind,
-            &stored,
-            is_plaintext,
-            false,
-        )
-        .await;
+        if matches!(db.store_relay_message(from, &message).await, Ok(false)) {
+            return;
+        }
     }
-    publish_incoming(
-        state,
-        from,
-        &LocalMsg {
-            id,
-            ts,
-            edit_ts,
-            kind,
-            payload: stored,
-            direction: "in".into(),
-            plaintext: is_plaintext,
-            read: false,
-        },
-    )
-    .await;
+    publish_incoming(state, from, &message).await;
 }
 
 pub(crate) async fn publish_incoming(state: &Arc<AppState>, from: i64, message: &LocalMsg) {
