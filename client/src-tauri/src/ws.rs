@@ -302,6 +302,7 @@ async fn handle_incoming(
             direction: "in".into(),
             plaintext: is_plaintext,
             read: false,
+            direct_pending: false,
         },
     )
     .await;

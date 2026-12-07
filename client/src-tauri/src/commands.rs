@@ -488,6 +488,7 @@ pub async fn edit_message(
             payload: text,
             plaintext: true,
             read: true,
+            direct_pending: false,
         });
     }
     send_outgoing(&state, peer, &id, ts, edit_ts, k, &text, true).await?;
@@ -500,6 +501,7 @@ pub async fn edit_message(
         payload: text,
         plaintext: true,
         read,
+        direct_pending: false,
     })
 }
 
@@ -550,6 +552,7 @@ pub async fn delete_message(
             payload: String::new(),
             plaintext: true,
             read: true,
+            direct_pending: false,
         });
     }
     send_outgoing(&state, peer, &id, ts, edit_ts, k, "", true).await?;
@@ -562,6 +565,7 @@ pub async fn delete_message(
         payload: String::new(),
         plaintext: true,
         read,
+        direct_pending: false,
     })
 }
 
