@@ -419,6 +419,7 @@ pub async fn send_media(
             payload,
             plaintext: true,
             read: true,
+            direct_pending: false,
         });
     }
     let id = random_id();
@@ -433,6 +434,7 @@ pub async fn send_media(
         payload,
         plaintext: true,
         read: false,
+        direct_pending: false,
     })
 }
 
