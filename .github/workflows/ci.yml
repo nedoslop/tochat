@@ -71,7 +71,7 @@ jobs:
       - name: Install Python test dependencies
         run: |
           pip install -r tests/requirements.txt
-          pip install argon2-cffi cryptography
+          pip install "websockets>=12,<14" argon2-cffi cryptography
       - name: Run pytest
         env:
           CHAT_PORT: "18080"
