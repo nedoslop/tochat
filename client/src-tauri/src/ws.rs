@@ -1,244 +1,22 @@
 use crate::db::{Database, LocalMsg, MsgRow};
-use crate::protocol::{
-    ClientMsg, ServerMsg, StoredMsg, UserStatus, P2P_VERSION, P2P_VERSION_HEADER,
-};
+use crate::protocol::{ClientMsg, ServerMsg, StoredMsg, UserStatus};
 use crate::sound::play_notification_chirp;
-use crate::state::{user_db_path, AppState, Me, WsSession};
-use futures_util::{SinkExt, StreamExt};
+use crate::state::AppState;
 use serde_json::json;
-use std::net::IpAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 #[cfg(not(target_os = "android"))]
 use tauri::UserAttentionType;
 use tauri::{Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
-use tokio::sync::{mpsc, oneshot};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
-use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::Message;
-use tokio_tungstenite::MaybeTlsStream;
+
+mod connection;
+pub use connection::{connect, disconnect};
 
 pub const NOTES_PEER: i64 = 0;
 
-/// WebSocket message/frame ceiling — must match the server.
-const MAX_WS_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
-
 /// Soft byte budget for one part of a multi-part history reply.
 const HISTORY_BATCH_BYTES: usize = 8 * 1024 * 1024;
-
-pub async fn connect(
-    state: Arc<AppState>,
-    base_url: String,
-    username: String,
-    password: String,
-    initial_status: UserStatus,
-) -> Result<(), String> {
-    shutdown_current_session(&state).await;
-
-    let db_path = user_db_path(&state.data_dir, &username, &base_url);
-    let db = Database::open(&db_path).map_err(|e| format!("open db: {e}"))?;
-
-    let ws_url = to_ws_url(&base_url)?;
-    let mut req = ws_url
-        .into_client_request()
-        .map_err(|e| format!("bad ws url: {e}"))?;
-    req.headers_mut().insert(
-        "Authorization",
-        format!("{username}:{password}")
-            .parse()
-            .map_err(|e| format!("bad auth header: {e}"))?,
-    );
-    req.headers_mut()
-        .insert(P2P_VERSION_HEADER, HeaderValue::from(P2P_VERSION));
-
-    let ws_config = WebSocketConfig::default()
-        .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
-        .max_frame_size(Some(MAX_WS_MESSAGE_BYTES));
-
-    let (stream, _resp) = tokio_tungstenite::connect_async_with_config(req, Some(ws_config), false)
-        .await
-        .map_err(|e| format!("ws connect failed: {e}"))?;
-
-    let local_ipv4 = match stream.get_ref() {
-        MaybeTlsStream::Plain(tcp) => {
-            tcp.local_addr()
-                .ok()
-                .and_then(|address| match address.ip().to_canonical() {
-                    IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
-                    _ => None,
-                })
-        }
-        _ => None,
-    };
-    let (mut sink, mut source) = stream.split();
-    let (tx, mut rx) = mpsc::unbounded_channel::<ClientMsg>();
-    let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-    let (writer_finished, mut writer_done) = oneshot::channel();
-    let session_id = state
-        .ws_counter
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-
-    *state.db.write().await = Some(Arc::new(db));
-    *state.me.write().await = Some(Me {
-        id: 0, // placeholder, replaced on AuthOk
-        username: username.clone(),
-    });
-    *state.server_url.write().await = Some(base_url.clone());
-    *state.my_status.write().await = initial_status;
-
-    state.load_encryption_from_db().await.ok();
-
-    let writer = tokio::spawn(async move {
-        let mut ping_interval = tokio::time::interval(Duration::from_secs(20));
-        ping_interval.tick().await;
-        loop {
-            tokio::select! {
-                Some(payload) = pong_rx.recv() => {
-                    if sink.send(Message::Pong(payload.into())).await.is_err() {
-                        break;
-                    }
-                }
-                msg = rx.recv() => {
-                    match msg {
-                        Some(m) => {
-                            let s = match serde_json::to_string(&m) {
-                                Ok(s) => s,
-                                Err(_) => continue,
-                            };
-                            if sink.send(Message::Text(s.into())).await.is_err() {
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
-                }
-                _ = ping_interval.tick() => {
-                    if sink.send(Message::Ping(Vec::new().into())).await.is_err() {
-                        break;
-                    }
-                }
-                else => break,
-            }
-        }
-        let _ = writer_finished.send(());
-        let _ = sink.close().await;
-    });
-
-    let reader_state = state.clone();
-    let p2p_ready = Arc::new(AtomicBool::new(false));
-    let reader_p2p_ready = p2p_ready.clone();
-    let mut ws = state.ws.lock().await;
-    let reader = tokio::spawn(async move {
-        let mut closed_by_server = false;
-        loop {
-            let msg = tokio::select! {
-                biased;
-                msg = source.next() => msg,
-                _ = &mut writer_done => break,
-            };
-            let Some(Ok(msg)) = msg else { break };
-            match msg {
-                Message::Text(t) => {
-                    if let Ok(sm) = serde_json::from_str::<ServerMsg>(&t) {
-                        let is_close = matches!(sm, ServerMsg::Close { .. });
-                        handle_server_msg(&reader_state, sm, session_id, &reader_p2p_ready).await;
-                        if is_close {
-                            closed_by_server = true;
-                            break;
-                        }
-                    }
-                }
-                Message::Ping(payload) => {
-                    let _ = pong_tx.send(payload.to_vec());
-                }
-                Message::Close(_) => break,
-                _ => {}
-            }
-        }
-
-        let lost = {
-            let mut ws = reader_state.ws.lock().await;
-            if ws.as_ref().is_some_and(|session| session.id == session_id) {
-                ws.take()
-            } else {
-                None
-            }
-        };
-        if let Some(lost) = lost {
-            lost.writer.abort();
-            drop(lost);
-            if !closed_by_server {
-                let _ = reader_state
-                    .app
-                    .emit("server-disconnected", json!({ "session_id": session_id }));
-            }
-        }
-    });
-
-    *ws = Some(WsSession {
-        id: session_id,
-        tx,
-        p2p_ready,
-        local_ipv4,
-        stun_server: None,
-        lan_probe: None,
-        reader,
-        writer,
-    });
-    Ok(())
-}
-
-pub async fn disconnect(state: &Arc<AppState>) -> Result<(), String> {
-    shutdown_current_session(state).await;
-    *state.db.write().await = None;
-    *state.me.write().await = None;
-    *state.server_url.write().await = None;
-    {
-        let mut map = state.encryption.write().await;
-        map.clear();
-    }
-    Ok(())
-}
-
-async fn shutdown_current_session(state: &Arc<AppState>) {
-    let old = {
-        let mut ws = state.ws.lock().await;
-        let old = ws.take();
-        state.direct_sessions.close_matching(|_| true).await;
-        old
-    };
-    let Some(mut s) = old else { return };
-    s.lan_probe = None;
-    drop(s.tx);
-    s.reader.abort();
-    // A JoinHandle must never be polled again after completion. Only on
-    // the timeout path has the writer NOT been driven to completion, so
-    // that is the only path where we may abort + await it.
-    if tokio::time::timeout(Duration::from_millis(500), &mut s.writer)
-        .await
-        .is_err()
-    {
-        s.writer.abort();
-        let _ = s.writer.await;
-    }
-    let _ = s.reader.await;
-}
-
-fn to_ws_url(base: &str) -> Result<String, String> {
-    let trimmed = base.trim().trim_end_matches('/');
-    if let Some(rest) = trimmed.strip_prefix("https://") {
-        Ok(format!("wss://{rest}/login"))
-    } else if let Some(rest) = trimmed.strip_prefix("http://") {
-        Ok(format!("ws://{rest}/login"))
-    } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
-        Ok(format!("{trimmed}/login"))
-    } else {
-        Err(format!("unsupported scheme in base url: {base}"))
-    }
-}
 
 async fn close_p2p(state: &AppState, session_id: u64, matches_peer: impl Fn(i64) -> bool) -> bool {
     let mut ws = state.ws.lock().await;
@@ -250,65 +28,33 @@ async fn close_p2p(state: &AppState, session_id: u64, matches_peer: impl Fn(i64)
     true
 }
 
-async fn handle_server_msg(
-    state: &Arc<AppState>,
-    sm: ServerMsg,
-    session_id: u64,
-    p2p_ready: &AtomicBool,
-) {
+async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64, login_id: u64) {
     match sm {
-        ServerMsg::AuthOk {
-            user_id,
-            username,
-            last_seen,
-            p2p_version,
-            stun_server,
-        } => {
-            let p2p_version = p2p_version.filter(|&version| version == P2P_VERSION);
-            let mut ws = state.ws.lock().await;
-            let Some(session) = ws.as_mut().filter(|session| session.id == session_id) else {
-                return;
-            };
-            session.stun_server = p2p_version.and(stun_server);
-            p2p_ready.store(p2p_version.is_some(), Ordering::Relaxed);
-            *state.me.write().await = Some(Me {
-                id: user_id,
-                username: username.clone(),
-            });
-            let _ = state.app.emit(
-                "auth-ok",
-                json!({
-                    "session_id": session_id,
-                    "user_id": user_id,
-                    "username": username,
-                    "last_seen": last_seen,
-                    "p2p_version": p2p_version,
-                }),
-            );
-        }
+        ServerMsg::AuthOk { .. } => {}
         ServerMsg::P2pSignal {
             from,
             from_session,
             signal,
         } => {
-            if p2p_ready.load(Ordering::Relaxed) {
-                let ws = state.ws.lock().await;
-                let Some(session) = ws.as_ref().filter(|session| session.id == session_id) else {
-                    return;
-                };
-                if let Some(probe) = session
-                    .lan_probe
-                    .as_ref()
-                    .filter(|probe| probe.peer == from)
-                {
-                    let _ = probe.signals.try_send((from_session, signal.clone()));
-                }
-                drop(ws);
-                let _ = state.app.emit(
-                    "p2p-signal",
-                    json!({ "from": from, "from_session": from_session, "signal": signal }),
-                );
+            let ws = state.ws.lock().await;
+            let Some(session) = ws
+                .as_ref()
+                .filter(|session| session.id == session_id && session.p2p_ready)
+            else {
+                return;
+            };
+            if let Some(probe) = session
+                .lan_probe
+                .as_ref()
+                .filter(|probe| probe.peer == from)
+            {
+                let _ = probe.signals.try_send((from_session, signal.clone()));
             }
+            drop(ws);
+            let _ = state.app.emit(
+                "p2p-signal",
+                json!({ "from": from, "from_session": from_session, "signal": signal }),
+            );
         }
         ServerMsg::Peers { peers } => {
             let _ = state.app.emit("peers", json!(peers));
@@ -407,7 +153,7 @@ async fn handle_server_msg(
             if close_p2p(state, session_id, |_| true).await {
                 let _ = state.app.emit(
                     "session-closed",
-                    json!({ "session_id": session_id, "reason": reason }),
+                    json!({ "session_id": login_id, "connection_id": session_id, "reason": reason }),
                 );
             }
         }

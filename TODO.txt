@@ -1,6 +1,8 @@
 [ ] Client: ensure new icon is updated everywhere
 [ ] Client: fix theme chaging when running multiple instances on the same PC (theme changes partially) + fix selected white theme at startup when system theme is dark (win32)
 
+[ ] P2P LAN: discover peers via UDP broadcast without a ToChat server. Limit discovery to the active LAN interfaces, rate-limit and back off broadcasts, and stop discovery once connected. Authenticate the peer before opening a direct session.
+
 (Implemented)
  [x] Add loading circle when syncing messages
      - Added SVG/CSS loading spinner in chat header when syncing (`chat-sync-indicator`).

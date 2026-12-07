@@ -211,7 +211,9 @@ impl DirectTransport {
                                     for frame in received {
                                         let message = match &frame {
                                             TextFrame::Receipt { id } => {
-                                                if let Some(receipt) = receipts.remove(id) {
+                                                let receipt = receipts.remove(id);
+                                                on_frame(frame).await;
+                                                if let Some(receipt) = receipt {
                                                     if let (Some(from), Some(hash)) = (local, receipt.hash) {
                                                         log_message("delivered", from, source, hash);
                                                     }

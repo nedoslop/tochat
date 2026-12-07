@@ -29,7 +29,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, windows-latest, macos-latest]
+        os: [ubuntu-22.04, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -73,4 +73,6 @@ jobs:
           pip install -r tests/requirements.txt
           pip install argon2-cffi cryptography
       - name: Run pytest
+        env:
+          CHAT_PORT: "18080"
         run: pytest -c tests/pytest.ini

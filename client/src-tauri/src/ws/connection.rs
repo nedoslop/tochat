@@ -1,0 +1,428 @@
+use std::net::{IpAddr, SocketAddrV4};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::json;
+use tauri::Emitter;
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::{self, Instant};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+use crate::db::Database;
+use crate::protocol::{ClientMsg, ServerMsg, UserStatus, P2P_VERSION, P2P_VERSION_HEADER};
+use crate::state::{user_db_path, AppState, Me, WsSession};
+
+use super::handle_server_msg;
+
+const MAX_WS_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
+const PING_INTERVAL: Duration = Duration::from_secs(20);
+const RECEIVE_TIMEOUT: Duration = Duration::from_secs(50);
+const FIRST_RETRY: Duration = Duration::from_secs(1);
+const MAX_RETRY: Duration = Duration::from_secs(20);
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct Credentials {
+    url: String,
+    authorization: HeaderValue,
+}
+
+struct Login {
+    id: u64,
+    user_id: i64,
+    username: String,
+    credentials: Credentials,
+}
+
+struct Authenticated {
+    socket: Socket,
+    user_id: i64,
+    username: String,
+    last_seen: i64,
+    p2p_version: Option<u16>,
+    stun_server: Option<SocketAddrV4>,
+}
+
+enum ConnectError {
+    Rejected,
+    Unavailable(String),
+}
+
+impl ConnectError {
+    fn message(self) -> String {
+        match self {
+            Self::Rejected => "The server rejected the login".into(),
+            Self::Unavailable(message) => message,
+        }
+    }
+}
+
+pub async fn connect(
+    state: Arc<AppState>,
+    base_url: String,
+    username: String,
+    password: String,
+    initial_status: UserStatus,
+) -> Result<(), String> {
+    let mut authorization: HeaderValue = format!("{username}:{password}")
+        .parse()
+        .map_err(|_| "Invalid login credentials")?;
+    authorization.set_sensitive(true);
+    let credentials = Credentials {
+        url: to_ws_url(&base_url)?,
+        authorization,
+    };
+    let id = state.ws_counter.fetch_add(1, Ordering::Relaxed);
+    {
+        let _lifecycle = state.login_lifecycle.lock().await;
+        state.login_id.send_replace(id);
+        clear_account(&state).await;
+    }
+
+    let mut current = state.login_id.subscribe();
+    if *current.borrow_and_update() != id {
+        return Err("Login cancelled".into());
+    }
+    let connection = tokio::select! {
+        result = authenticate(&credentials) => result.map_err(ConnectError::message)?,
+        _ = current.changed() => return Err("Login cancelled".into()),
+    };
+
+    let _lifecycle = state.login_lifecycle.lock().await;
+    if *state.login_id.borrow() != id {
+        return Err("Login cancelled".into());
+    }
+    let db = Database::open(&user_db_path(&state.data_dir, &username, &base_url))
+        .map_err(|error| format!("open db: {error}"))?;
+    let login = Arc::new(Login {
+        id,
+        user_id: connection.user_id,
+        username: connection.username.clone(),
+        credentials,
+    });
+    *state.db.write().await = Some(Arc::new(db));
+    *state.me.write().await = Some(Me {
+        id: login.user_id,
+        username: login.username.clone(),
+    });
+    *state.server_url.write().await = Some(base_url);
+    *state.my_status.write().await = initial_status;
+    state.load_encryption_from_db().await.ok();
+
+    let mut ws = state.ws.lock().await;
+    *ws = Some(install_socket(&state, login, connection, id, None));
+    Ok(())
+}
+
+pub async fn disconnect(state: &AppState) -> Result<(), String> {
+    let _lifecycle = state.login_lifecycle.lock().await;
+    state.login_id.send_replace(0);
+    clear_account(state).await;
+    Ok(())
+}
+
+async fn clear_account(state: &AppState) {
+    shutdown_current_session(state).await;
+    *state.db.write().await = None;
+    *state.me.write().await = None;
+    *state.server_url.write().await = None;
+    state.encryption.write().await.clear();
+    state.pending_lookups.lock().await.clear();
+}
+
+async fn shutdown_current_session(state: &AppState) {
+    let old = {
+        let mut ws = state.ws.lock().await;
+        let old = ws.take();
+        state.direct_sessions.close_matching(|_| true).await;
+        old
+    };
+    let Some(mut session) = old else { return };
+    session.lan_probe = None;
+    drop(session.tx);
+    session.reader.abort();
+    if time::timeout(Duration::from_millis(500), &mut session.writer)
+        .await
+        .is_err()
+    {
+        session.writer.abort();
+        let _ = session.writer.await;
+    }
+    let _ = session.reader.await;
+}
+
+async fn authenticate(credentials: &Credentials) -> Result<Authenticated, ConnectError> {
+    let handshake = async {
+        let mut request = credentials
+            .url
+            .as_str()
+            .into_client_request()
+            .map_err(|error| ConnectError::Unavailable(format!("bad ws url: {error}")))?;
+        request
+            .headers_mut()
+            .insert("Authorization", credentials.authorization.clone());
+        request
+            .headers_mut()
+            .insert(P2P_VERSION_HEADER, HeaderValue::from(P2P_VERSION));
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
+            .max_frame_size(Some(MAX_WS_MESSAGE_BYTES));
+        let (mut socket, _) =
+            tokio_tungstenite::connect_async_with_config(request, Some(config), false)
+                .await
+                .map_err(|error| match error {
+                    WebSocketError::Http(response)
+                        if matches!(
+                            response.status(),
+                            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                        ) =>
+                    {
+                        ConnectError::Rejected
+                    }
+                    other => ConnectError::Unavailable(format!("ws connect failed: {other}")),
+                })?;
+        while let Some(Ok(message)) = socket.next().await {
+            match message {
+                Message::Text(payload) => {
+                    let Ok(ServerMsg::AuthOk {
+                        user_id,
+                        username,
+                        last_seen,
+                        p2p_version,
+                        stun_server,
+                    }) = serde_json::from_str(&payload)
+                    else {
+                        return Err(ConnectError::Unavailable(
+                            "Expected server authentication reply".into(),
+                        ));
+                    };
+                    return Ok(Authenticated {
+                        socket,
+                        user_id,
+                        username,
+                        last_seen,
+                        p2p_version,
+                        stun_server,
+                    });
+                }
+                Message::Ping(data) => {
+                    if socket.send(Message::Pong(data)).await.is_err() {
+                        break;
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+        Err(ConnectError::Unavailable(
+            "Server disconnected before authentication".into(),
+        ))
+    };
+    time::timeout(HANDSHAKE_TIMEOUT, handshake)
+        .await
+        .map_err(|_| ConnectError::Unavailable("Server connection timed out".into()))?
+}
+
+fn install_socket(
+    state: &Arc<AppState>,
+    login: Arc<Login>,
+    connection: Authenticated,
+    id: u64,
+    resume_status: Option<UserStatus>,
+) -> WsSession {
+    let p2p_version = connection
+        .p2p_version
+        .filter(|&version| version == P2P_VERSION);
+    let stun_server = p2p_version.and(connection.stun_server);
+    let local_ipv4 = match connection.socket.get_ref() {
+        MaybeTlsStream::Plain(tcp) => {
+            tcp.local_addr()
+                .ok()
+                .and_then(|address| match address.ip().to_canonical() {
+                    IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+                    _ => None,
+                })
+        }
+        _ => None,
+    };
+    let (mut sink, mut source) = connection.socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<ClientMsg>();
+    let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (writer_finished, mut writer_done) = oneshot::channel();
+
+    if let Some(status) = resume_status {
+        let _ = tx.send(ClientMsg::SetStatus { status });
+    }
+    let writer = tokio::spawn(async move {
+        let mut ping = time::interval_at(Instant::now() + PING_INTERVAL, PING_INTERVAL);
+        loop {
+            let frame = tokio::select! {
+                Some(payload) = pong_rx.recv() => Message::Pong(payload.into()),
+                msg = rx.recv() => {
+                    let Some(msg) = msg else { break };
+                    let Ok(payload) = serde_json::to_string(&msg) else { continue };
+                    Message::Text(payload.into())
+                }
+                _ = ping.tick() => Message::Ping(Vec::new().into()),
+            };
+            if sink.send(frame).await.is_err() {
+                break;
+            }
+        }
+        let _ = writer_finished.send(());
+        let _ = sink.close().await;
+    });
+
+    let event = if resume_status.is_some() {
+        "server-reconnected"
+    } else {
+        "auth-ok"
+    };
+    let _ = state.app.emit(
+        event,
+        json!({
+            "session_id": login.id,
+            "connection_id": id,
+            "user_id": login.user_id,
+            "username": login.username,
+            "last_seen": connection.last_seen,
+            "p2p_version": p2p_version,
+        }),
+    );
+
+    let reader_state = state.clone();
+    let reader = tokio::spawn(async move {
+        let mut closed_by_server = false;
+        // A dead route may leave the TCP socket open. Require periodic traffic,
+        // usually the server's reply to our WebSocket ping.
+        loop {
+            let message = tokio::select! {
+                biased;
+                result = time::timeout(RECEIVE_TIMEOUT, source.next()) => result.ok().flatten(),
+                _ = &mut writer_done => break,
+            };
+            let Some(Ok(message)) = message else { break };
+            match message {
+                Message::Text(payload) => {
+                    if let Ok(msg) = serde_json::from_str::<ServerMsg>(&payload) {
+                        closed_by_server = matches!(msg, ServerMsg::Close { .. });
+                        handle_server_msg(&reader_state, msg, id, login.id).await;
+                        if closed_by_server {
+                            break;
+                        }
+                    }
+                }
+                Message::Ping(payload) => {
+                    let _ = pong_tx.send(payload.to_vec());
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+
+        let lost = {
+            let mut ws = reader_state.ws.lock().await;
+            if ws.as_ref().is_some_and(|session| session.id == id) {
+                ws.take()
+            } else {
+                None
+            }
+        };
+        if let Some(lost) = lost {
+            lost.writer.abort();
+            drop(lost);
+            if !closed_by_server && *reader_state.login_id.borrow() == login.id {
+                let _ = reader_state.app.emit(
+                    "server-disconnected",
+                    json!({
+                        "session_id": login.id,
+                        "connection_id": id,
+                    }),
+                );
+                reconnect(&reader_state, login).await;
+            }
+        }
+    });
+
+    WsSession {
+        id,
+        tx,
+        p2p_ready: p2p_version.is_some(),
+        local_ipv4,
+        stun_server,
+        lan_probe: None,
+        reader,
+        writer,
+    }
+}
+
+async fn reconnect(state: &Arc<AppState>, login: Arc<Login>) {
+    let mut current = state.login_id.subscribe();
+    let mut wait = FIRST_RETRY;
+    loop {
+        if *current.borrow_and_update() != login.id {
+            return;
+        }
+        let attempt = async {
+            time::sleep(wait).await;
+            authenticate(&login.credentials).await
+        };
+        let result = tokio::select! {
+            _ = current.changed() => return,
+            result = attempt => result,
+        };
+        match result {
+            Ok(connection)
+                if connection.user_id == login.user_id && connection.username == login.username =>
+            {
+                let _lifecycle = state.login_lifecycle.lock().await;
+                if *state.login_id.borrow() != login.id {
+                    return;
+                }
+                let status = *state.my_status.read().await;
+                let mut ws = state.ws.lock().await;
+                if ws.is_none() {
+                    let id = state.ws_counter.fetch_add(1, Ordering::Relaxed);
+                    *ws = Some(install_socket(state, login, connection, id, Some(status)));
+                }
+                return;
+            }
+            Ok(_) | Err(ConnectError::Rejected) => {
+                let _lifecycle = state.login_lifecycle.lock().await;
+                if *state.login_id.borrow() == login.id {
+                    state.direct_sessions.close_matching(|_| true).await;
+                    let _ = state.app.emit(
+                        "session-closed",
+                        json!({
+                            "session_id": login.id,
+                            "reason": "sign_in_required",
+                        }),
+                    );
+                }
+                return;
+            }
+            Err(ConnectError::Unavailable(_)) => wait = (wait * 2).min(MAX_RETRY),
+        }
+    }
+}
+
+fn to_ws_url(base: &str) -> Result<String, String> {
+    let trimmed = base.trim().trim_end_matches('/');
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        Ok(format!("wss://{rest}/login"))
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        Ok(format!("ws://{rest}/login"))
+    } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+        Ok(format!("{trimmed}/login"))
+    } else {
+        Err(format!("unsupported scheme in base url: {base}"))
+    }
+}

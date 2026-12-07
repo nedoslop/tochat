@@ -25,6 +25,7 @@ export const state = {
   meId: null,
   meName: null,
   sessionId: null,
+  connectionId: null,
   serverConnected: false,
   directPeers: new Set(),
 
@@ -77,6 +78,7 @@ export function resetState() {
   state.meId = null;
   state.meName = null;
   state.sessionId = null;
+  state.connectionId = null;
   state.serverConnected = false;
   state.directPeers.clear();
   state.currentPeer = null;

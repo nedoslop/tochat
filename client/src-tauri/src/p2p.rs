@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio::time::{self, Instant, MissedTickBehavior};
 
 use crate::protocol::{ClientMsg, P2pSignal};
-pub use direct::{DirectSessions, DirectTransport};
+pub use direct::{DirectSender, DirectSessions, DirectTransport};
 pub use secure::SecureLanProbe;
 use secure::SECURE_PACKET_SIZE;
 pub use text::{DirectMessage, TextFrame};

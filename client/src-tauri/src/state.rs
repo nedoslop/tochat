@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::audio::AudioManager;
@@ -70,7 +70,7 @@ impl Default for EncryptionMap {
 pub struct WsSession {
     pub id: u64,
     pub tx: mpsc::UnboundedSender<ClientMsg>,
-    pub p2p_ready: Arc<AtomicBool>,
+    pub p2p_ready: bool,
     pub local_ipv4: Option<Ipv4Addr>,
     pub stun_server: Option<SocketAddrV4>,
     pub lan_probe: Option<LanProbe>,
@@ -113,6 +113,8 @@ pub struct AppState {
     pub encryption: RwLock<EncryptionMap>,
     pub my_status: RwLock<UserStatus>,
     pub ws_counter: AtomicU64,
+    pub login_id: watch::Sender<u64>,
+    pub login_lifecycle: Mutex<()>,
     /// In-flight `resolve_user` lookups keyed by username.
     pub pending_lookups: Mutex<HashMap<String, oneshot::Sender<Option<i64>>>>,
 }
@@ -135,6 +137,8 @@ impl AppState {
             encryption: RwLock::new(EncryptionMap::new()),
             my_status: RwLock::new(UserStatus::Online),
             ws_counter: AtomicU64::new(1),
+            login_id: watch::channel(0).0,
+            login_lifecycle: Mutex::new(()),
             pending_lookups: Mutex::new(HashMap::new()),
         }
     }

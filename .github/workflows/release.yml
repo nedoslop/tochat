@@ -23,52 +23,31 @@ jobs:
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tochat-server-linux-x86_64.tar.gz
-          - name: linux-arm64
-            os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            archive: tochat-server-linux-arm64.tar.gz
           - name: windows-x86_64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             archive: tochat-server-windows-x86_64.zip
-          - name: macos-universal
-            os: macos-latest
-            target: universal-apple-darwin
-            archive: tochat-server-macos-universal.tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target == 'universal-apple-darwin' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
+          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: server
           key: server-${{ matrix.name }}
 
-      - name: Build server (Linux / Windows)
-        if: matrix.target != 'universal-apple-darwin'
+      - name: Build server
         working-directory: server
         env:
           RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
         run: cargo build --release --target ${{ matrix.target }}
 
-      - name: Build server (macOS universal)
-        if: matrix.target == 'universal-apple-darwin'
-        working-directory: server
-        run: |
-          cargo build --release --target aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
-          mkdir -p target/universal-apple-darwin/release
-          lipo -create \
-            target/aarch64-apple-darwin/release/chat-server \
-            target/x86_64-apple-darwin/release/chat-server \
-            -output target/universal-apple-darwin/release/chat-server
-
-      - name: Package server (Unix)
-        if: runner.os != 'Windows'
+      - name: Package server (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           mkdir -p dist
@@ -88,89 +67,47 @@ jobs:
           name: server-${{ matrix.name }}
           path: ${{ matrix.archive }}
 
-  build-client-desktop:
-    name: Client Desktop (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: windows-x86_64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
-          - name: linux-x86_64
-            os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-          - name: macos-universal
-            os: macos-latest
-            target: universal-apple-darwin
-    runs-on: ${{ matrix.os }}
+  build-client-windows:
+    name: Client Windows (x86_64)
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target == 'universal-apple-darwin' && 'aarch64-apple-darwin,x86_64-apple-darwin' || matrix.target }}
+          targets: x86_64-pc-windows-msvc
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: client/src-tauri
-          key: client-desktop-${{ matrix.name }}
+          key: client-windows-x86_64
 
-      - name: Install Linux Tauri dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            libwebkit2gtk-4.1-dev \
-            build-essential \
-            curl \
-            wget \
-            file \
-            libxdo-dev \
-            libssl-dev \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
-            libasound2-dev
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
 
       - name: Install tauri-cli
-        uses: taiki-e/install-action@cargo-tauri
+        run: cargo binstall -y tauri-cli --version "^2.0.0" --locked
 
       - name: Build Tauri app (Windows)
-        if: runner.os == 'Windows'
         working-directory: client
         env:
           STATIC_VCRUNTIME: 'true'
           RUSTFLAGS: '--remap-path-prefix =/ -C link-arg=/DEBUG:NONE'
-        run: cargo tauri build --target ${{ matrix.target }}
+        run: cargo tauri build --target x86_64-pc-windows-msvc
 
-      - name: Build Tauri app (Linux)
-        if: runner.os == 'Linux'
-        working-directory: client
-        run: cargo tauri build --target ${{ matrix.target }}
-
-      - name: Build Tauri app (macOS universal)
-        if: runner.os == 'macOS'
-        working-directory: client
-        run: cargo tauri build --target universal-apple-darwin
-
-      - name: Collect desktop bundles
+      - name: Collect Windows bundles
         shell: bash
         run: |
           mkdir -p out
-          BUNDLE_DIR="client/src-tauri/target/${{ matrix.target }}/release/bundle"
-          find "$BUNDLE_DIR" -maxdepth 2 -type f \( \
-            -name "*.msi" -o \
-            -name "*.exe" -o \
-            -name "*.deb" -o \
-            -name "*.rpm" -o \
-            -name "*.AppImage" -o \
-            -name "*.dmg" \
-          \) -exec cp {} out/ \;
+          BUNDLE_DIR="client/src-tauri/target/x86_64-pc-windows-msvc/release/bundle"
+          find "$BUNDLE_DIR" -maxdepth 2 -type f \( -name "*.msi" -o -name "*.exe" \) -exec cp {} out/ \;
           ls -la out/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: client-${{ matrix.name }}
+          name: client-windows-x86_64
           path: out/*
 
   build-client-android:
@@ -188,23 +125,25 @@ jobs:
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,i686-linux-android,x86_64-linux-android
 
-      - name: Setup Android NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK and build-tools
+      - name: Configure Android NDK
         run: |
-          NDK_VER="27.2.12479018"
-          sdkmanager "ndk;${NDK_VER}" "build-tools;35.0.0"
-          echo "NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VER}" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME}/ndk/${NDK_VER}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${ANDROID_NDK_LATEST_HOME}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=${ANDROID_NDK_LATEST_HOME}" >> "$GITHUB_ENV"
+          echo "NDK_HOME=${ANDROID_NDK_LATEST_HOME}"
+          ls -la "${ANDROID_HOME}/build-tools"
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: client/src-tauri
           key: client-android
 
+      - name: Install cargo-binstall
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-binstall
+
       - name: Install tauri-cli
-        uses: taiki-e/install-action@cargo-tauri
+        run: cargo binstall -y tauri-cli --version "^2.0.0" --locked
 
       - name: Build Android APK
         working-directory: client
@@ -225,7 +164,8 @@ jobs:
             -keyalg RSA -keysize 2048 -validity 10000 \
             -storepass android -keypass android \
             -dname "CN=tochat,O=nedoslop,C=US"
-          "${ANDROID_HOME}/build-tools/35.0.0/apksigner" sign \
+          APKSIGNER=$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" sign \
             --ks release-temp.keystore \
             --ks-pass pass:android \
             --key-pass pass:android \
@@ -238,60 +178,9 @@ jobs:
           name: client-android
           path: out/*
 
-  build-client-ios:
-    name: Client iOS (unsigned)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: client/src-tauri
-          key: client-ios
-
-      - name: Install tauri-cli
-        uses: taiki-e/install-action@cargo-tauri
-
-      - name: Initialize iOS project
-        working-directory: client
-        run: cargo tauri ios init
-
-      - name: Build unsigned iOS IPA
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd client/src-tauri/gen/apple
-          PROJECT=$(find . -maxdepth 1 -name "*.xcodeproj" | head -n 1)
-          SCHEME=$(xcodebuild -list -project "$PROJECT" | awk '/Schemes:/{flag=1; next} flag && NF{print $1; exit}')
-          echo "Building project=$PROJECT scheme=$SCHEME"
-          xcodebuild \
-            -project "$PROJECT" \
-            -scheme "$SCHEME" \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build \
-            CODE_SIGN_IDENTITY="" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            build
-          mkdir -p Payload out
-          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -n 1)
-          cp -R "$APP_PATH" Payload/
-          zip -r out/tochat-ios-unsigned.ipa Payload
-          ls -la out/
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: client-ios
-          path: client/src-tauri/gen/apple/out/*
-
   publish-release:
     name: Publish GitHub Release
-    needs: [build-server, build-client-desktop, build-client-android, build-client-ios]
+    needs: [build-server, build-client-windows, build-client-android]
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts

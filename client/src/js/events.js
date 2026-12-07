@@ -112,6 +112,7 @@ export async function setupEvents() {
     state.meId = e.payload.user_id;
     state.meName = e.payload.username;
     state.sessionId = e.payload.session_id;
+    state.connectionId = e.payload.connection_id;
     state.serverConnected = true;
     state.directPeers.clear();
     applyMyProfile();
@@ -500,8 +501,8 @@ export async function setupEvents() {
   });
 
   await listen("session-closed", async (e) => {
-    const { session_id: sessionId, reason } = e.payload;
-    if (state.sessionId !== sessionId) return;
+    const { session_id: sessionId, connection_id: connectionId, reason } = e.payload;
+    if (state.sessionId !== sessionId || (connectionId != null && state.connectionId !== connectionId)) return;
     if (reason === "account_deleted") {
       await showAlert("Your account has been deleted.", {
         title: "Account deleted",
@@ -516,6 +517,10 @@ export async function setupEvents() {
         "You were signed in from another window or device. This session has been closed.",
         { title: "Session closed" },
       );
+    } else if (reason === "sign_in_required") {
+      await showAlert("The server no longer recognizes this login. Sign in again.", {
+        title: "Sign-in required",
+      });
     } else {
       await showAlert("The server closed this session.", {
         title: "Session closed",
@@ -529,7 +534,7 @@ export async function setupEvents() {
   });
 
   await listen("server-disconnected", ({ payload }) => {
-    if (state.sessionId !== payload.session_id) return;
+    if (state.sessionId !== payload.session_id || state.connectionId !== payload.connection_id) return;
     state.serverConnected = false;
     state.online.clear();
     for (const peer of state.syncingPeers) clearSync(peer);
@@ -537,6 +542,16 @@ export async function setupEvents() {
     updateChatHeader();
     toast("Server disconnected.");
     void refreshOfflineDirectPeers();
+  });
+
+  await listen("server-reconnected", ({ payload }) => {
+    if (state.sessionId !== payload.session_id || payload.connection_id <= state.connectionId) return;
+    state.connectionId = payload.connection_id;
+    state.serverConnected = true;
+    state.directPeers.clear();
+    renderSidebar();
+    updateChatHeader();
+    toast("Server reconnected.");
   });
 
   await listen("direct-peers-changed", () => void refreshOfflineDirectPeers());

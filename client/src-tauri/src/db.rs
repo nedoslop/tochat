@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, Row, TransactionBehavior};
 use serde::Serialize;
 use tokio::sync::Mutex;
 
@@ -17,6 +17,7 @@ pub struct LocalMsg {
     /// For outgoing: has the peer acknowledged reading it?
     /// For incoming: have we read it (used for unread badges)?
     pub read: bool,
+    pub direct_pending: bool,
 }
 
 impl LocalMsg {
@@ -30,7 +31,22 @@ impl LocalMsg {
             payload,
             plaintext: true,
             read: false,
+            direct_pending: false,
         }
+    }
+
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            direction: row.get(1)?,
+            ts: row.get(2)?,
+            edit_ts: row.get(3)?,
+            kind: row.get(4)?,
+            payload: row.get(5)?,
+            plaintext: row.get(6)?,
+            read: row.get(7)?,
+            direct_pending: row.get(8)?,
+        })
     }
 }
 
@@ -64,7 +80,14 @@ const UPSERT_SQL: &str = "INSERT INTO messages
         kind      = excluded.kind,
         payload   = excluded.payload,
         plaintext = excluded.plaintext,
-        read      = MAX(messages.read, excluded.read)";
+        read      = MAX(messages.read, excluded.read)
+    WHERE NOT ?10 OR (
+        messages.direction = 'in' AND (
+            excluded.edit_ts > messages.edit_ts OR (
+                excluded.edit_ts = messages.edit_ts AND excluded.plaintext > messages.plaintext
+            )
+        )
+    )";
 
 #[derive(Clone)]
 pub struct Database {
@@ -73,7 +96,7 @@ pub struct Database {
 
 impl Database {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         // Multiple instances of the client can share the same on-disk DB.
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.execute_batch(
@@ -91,6 +114,7 @@ impl Database {
                 payload   TEXT NOT NULL,
                 plaintext INTEGER NOT NULL DEFAULT 0,
                 read      INTEGER NOT NULL DEFAULT 0,
+                direct_pending INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY (peer_id, id)
             );
             CREATE INDEX IF NOT EXISTS idx_messages_peer_ts ON messages(peer_id, ts);
@@ -120,6 +144,17 @@ impl Database {
             );
             "#,
         )?;
+        // Existing databases and concurrent instances must both see the column.
+        let migration = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let has_direct_pending: bool = migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'direct_pending')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_direct_pending {
+            migration.execute_batch("ALTER TABLE messages ADD COLUMN direct_pending INTEGER NOT NULL DEFAULT 0")?;
+        }
+        migration.commit()?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -221,7 +256,8 @@ impl Database {
                 kind,
                 payload,
                 plaintext as i64,
-                read as i64
+                read as i64,
+                false,
             ],
         );
     }
@@ -233,15 +269,16 @@ impl Database {
         let inserted = conn
             .execute(
                 "INSERT INTO messages
-                 (peer_id, id, direction, ts, edit_ts, kind, payload, plaintext, read)
-                 VALUES (?1, ?2, ?3, ?4, ?4, 'text', ?5, 1, 0)
+                 (peer_id, id, direction, ts, edit_ts, kind, payload, plaintext, read, direct_pending)
+                 VALUES (?1, ?2, ?3, ?4, ?4, 'text', ?5, 1, 0, ?6)
                  ON CONFLICT(peer_id, id) DO NOTHING",
                 params![
                     peer,
                     message.id,
                     message.direction,
                     message.ts,
-                    message.payload
+                    message.payload,
+                    message.direct_pending,
                 ],
             )
             .map_err(|error| error.to_string())?;
@@ -261,6 +298,26 @@ impl Database {
         } else {
             Err("Message ID conflicts with existing history".into())
         }
+    }
+
+    pub async fn store_relay_message(&self, peer: i64, message: &LocalMsg) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            UPSERT_SQL,
+            params![
+                peer, message.id, message.direction, message.ts, message.edit_ts,
+                message.kind, message.payload, message.plaintext, message.read, true,
+            ],
+        ).map(|changed| changed != 0)
+    }
+
+    pub async fn clear_direct_pending(&self, peer: i64, id: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "UPDATE messages SET direct_pending = 0
+             WHERE peer_id = ?1 AND id = ?2 AND direction = 'out' AND direct_pending = 1",
+            params![peer, id],
+        ).map(|changed| changed != 0)
     }
 
     pub async fn discard_unsent_text(&self, peer: i64, message: &LocalMsg) {
@@ -299,7 +356,8 @@ impl Database {
                     r.kind,
                     r.payload,
                     r.plaintext as i64,
-                    r.read as i64
+                    r.read as i64,
+                    false,
                 ]);
             }
         }
@@ -311,21 +369,10 @@ impl Database {
     pub async fn get_message(&self, peer_id: i64, id: &str) -> Option<LocalMsg> {
         let conn = self.conn.lock().await;
         conn.query_row(
-            "SELECT id, direction, ts, edit_ts, kind, payload, plaintext, read
+            "SELECT id, direction, ts, edit_ts, kind, payload, plaintext, read, direct_pending
              FROM messages WHERE peer_id = ?1 AND id = ?2",
             params![peer_id, id],
-            |r| {
-                Ok(LocalMsg {
-                    id: r.get(0)?,
-                    direction: r.get(1)?,
-                    ts: r.get(2)?,
-                    edit_ts: r.get(3)?,
-                    kind: r.get(4)?,
-                    payload: r.get(5)?,
-                    plaintext: r.get::<_, i64>(6)? != 0,
-                    read: r.get::<_, i64>(7)? != 0,
-                })
-            },
+            LocalMsg::from_row,
         )
         .ok()
     }
@@ -346,7 +393,7 @@ impl Database {
             None => -1,
         };
         let mut stmt = match conn.prepare_cached(
-            "SELECT id, direction, ts, edit_ts, kind, payload, plaintext, read
+            "SELECT id, direction, ts, edit_ts, kind, payload, plaintext, read, direct_pending
              FROM messages
              WHERE peer_id = ?1 AND (?2 IS NULL OR ts < ?2)
              ORDER BY ts DESC, edit_ts DESC
@@ -355,18 +402,7 @@ impl Database {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let rows = stmt.query_map(params![peer_id, before_ts, limit_i64], |r| {
-            Ok(LocalMsg {
-                id: r.get(0)?,
-                direction: r.get(1)?,
-                ts: r.get(2)?,
-                edit_ts: r.get(3)?,
-                kind: r.get(4)?,
-                payload: r.get(5)?,
-                plaintext: r.get::<_, i64>(6)? != 0,
-                read: r.get::<_, i64>(7)? != 0,
-            })
-        });
+        let rows = stmt.query_map(params![peer_id, before_ts, limit_i64], LocalMsg::from_row);
         let mut msgs: Vec<_> = match rows {
             Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
             Err(_) => Vec::new(),
@@ -393,7 +429,7 @@ impl Database {
             None => -1,
         };
         let mut stmt = match conn.prepare_cached(
-            "SELECT id, direction, ts, edit_ts, kind, payload, plaintext, read
+            "SELECT id, direction, ts, edit_ts, kind, payload, plaintext, read, direct_pending
              FROM messages
              WHERE peer_id = ?1 AND edit_ts > ?2 AND (?3 IS NULL OR ts < ?3)
              ORDER BY ts DESC, edit_ts DESC
@@ -402,18 +438,10 @@ impl Database {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let rows = stmt.query_map(params![peer_id, since, before, limit_i64], |r| {
-            Ok(LocalMsg {
-                id: r.get(0)?,
-                direction: r.get(1)?,
-                ts: r.get(2)?,
-                edit_ts: r.get(3)?,
-                kind: r.get(4)?,
-                payload: r.get(5)?,
-                plaintext: r.get::<_, i64>(6)? != 0,
-                read: r.get::<_, i64>(7)? != 0,
-            })
-        });
+        let rows = stmt.query_map(
+            params![peer_id, since, before, limit_i64],
+            LocalMsg::from_row,
+        );
         let mut msgs: Vec<_> = match rows {
             Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
             Err(_) => Vec::new(),

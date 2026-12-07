@@ -1,4 +1,3 @@
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +9,9 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::crypto::{decode_psk, validate_secret, EncryptionConfig, EncryptionMethod};
 use crate::db::LocalMsg;
-use crate::p2p::{check_connection, DirectMessage, LanProbe, SecureLanProbe, TextFrame};
+use crate::p2p::{
+    check_connection, DirectMessage, DirectSender, LanProbe, SecureLanProbe, TextFrame,
+};
 use crate::protocol::{ClientMsg, MessageKind, P2pSignal, UserStatus};
 use crate::state::{read_theme, theme_path, user_db_path, AppState};
 use crate::util::{decode_data_url, decode_payload_bytes, now_ms, random_id};
@@ -122,7 +123,7 @@ pub async fn send_p2p_signal(
 ) -> Result<(), String> {
     let ws = state.ws.lock().await;
     let session = ws.as_ref().ok_or_else(|| "not connected".to_string())?;
-    if !session.p2p_ready.load(Ordering::Relaxed) {
+    if !session.p2p_ready {
         return Err("P2P is not available on this connection".into());
     }
     session
@@ -168,7 +169,7 @@ pub async fn check_lan_connection(
     let (ip, stun_server, outbound, registration, incoming) = {
         let mut ws = state.ws.lock().await;
         let session = ws.as_mut().ok_or_else(|| "Not connected".to_string())?;
-        if !session.p2p_ready.load(Ordering::Relaxed) {
+        if !session.p2p_ready {
             return Err("P2P is not available on this connection".into());
         }
         let stun_server = if internet {
@@ -246,6 +247,16 @@ pub async fn check_lan_connection(
                                     false
                                 }
                             }
+                        }
+                        TextFrame::Receipt { id } => {
+                            if matches!(db.clear_direct_pending(peer, &id).await, Ok(true)) {
+                                let _ = state.app.emit("direct-delivery-confirmed", json!({
+                                    "session_id": *state.login_id.borrow(),
+                                    "peer": peer,
+                                    "id": id,
+                                }));
+                            }
+                            true
                         }
                         TextFrame::Test { text } if cfg!(debug_assertions) => {
                             let _ = state
