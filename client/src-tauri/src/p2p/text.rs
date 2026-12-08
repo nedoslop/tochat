@@ -116,7 +116,7 @@ impl TextChannel {
 
     pub(super) fn send(&mut self, frame: &TextFrame) -> Result<(), &'static str> {
         if !self.ready() {
-            return Err("Direct LAN text is not ready on both devices");
+            return Err("Direct text is not ready on both devices");
         }
         if !frame.is_valid() {
             return Err("Invalid direct text message");

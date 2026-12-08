@@ -94,7 +94,7 @@ async function refreshOfflineDirectPeers() {
     if (state.serverConnected || state.sessionId !== sessionId || request !== directPeerRefresh) {
       return;
     }
-    state.directPeers = new Set(peers);
+    state.directPeers = new Map(peers);
     renderSidebar();
     updateChatHeader();
   } catch (_) {}

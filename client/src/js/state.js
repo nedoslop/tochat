@@ -27,7 +27,7 @@ export const state = {
   sessionId: null,
   connectionId: null,
   serverConnected: false,
-  directPeers: new Set(),
+  directPeers: new Map(),
 
   // Current chat peer ID (number) or NOTES_PEER (0).
   currentPeer: null,

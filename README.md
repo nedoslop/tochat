@@ -72,7 +72,21 @@ Set **Server URL** on both clients to the address of **ToChat**, for example
 `http://203.0.113.10:8080` if both services are on that VPS. Connect the
 devices from different networks, such as home Wi-Fi and a mobile hotspot.
 Set the same **Pre-shared key** and run **Check P2P over Internet** on both
-devices. A successful check shows `Direct P2P over Internet confirmed.`
+devices within 15 seconds. A successful probe shows
+`Direct P2P over Internet confirmed.`
+Wait for `text=ready route=internet` on both clients before sending chat
+text. Send and verify a reply in the normal composer while the server is
+running. For the offline test, stop the test server while the existing
+chat is open. It should show **Direct Internet · server disconnected**,
+and both devices should still be able to send text and receive
+**Delivered directly.**
+
+During a development check, compare `stun_mapping` and `remote_candidate`
+on both devices. A `peer_reflexive_candidate` records a different UDP
+source port learned from an authenticated probe at the same public IP.
+If either side reports `no_udp_from_candidate` despite valid STUN replies
+and signal exchange, no peer datagram reached that side from the advertised
+IP. Try the check from the intended client networks before changing routes.
 
 ## Connection check logs
 
@@ -92,7 +106,7 @@ check logs `udp=probe_ack` instead.
 | `no_peer_signal` | No peer signal reached this check. |
 | `no_usable_candidates` | Peer signals arrived without adding a usable route. |
 | `udp_send_failed` | UDP send attempts all failed locally. |
-| `no_udp_from_candidate` | No datagram arrived from a candidate endpoint. Compare `udp_sent` and `udp_received` on both devices. |
+| `no_udp_from_candidate` | No datagram arrived from a candidate endpoint or its advertised Internet IP. Compare `udp_sent` and `udp_received` on both devices. |
 | `no_valid_probe` | UDP reached the client from a candidate, but every frame failed validation. For an encrypted check, verify the chat key on both devices. |
 | `no_matching_ack` | A valid frame arrived, but no acknowledgment matched this check's challenge. |
 
@@ -108,7 +122,7 @@ Repeat the encrypted check on both devices to replace the session.
 Signing out, leaving the chat, blocking the peer, or changing the chat key
 closes the local session. Watch for `session=closed` in the logs.
 
-## Send chat text directly on LAN
+## Send chat text directly
 
 Keep the server running for this check. On Mac and Windows, open the same
 chat with the same **Pre-shared key**, run **Check encrypted LAN connection**
@@ -126,7 +140,7 @@ ports, and a shared SHA-256 fingerprint of the message ID, timestamp and text.
 `queued` means KCP accepted the message. `delivered` means the sender received
 confirmation from the other client. These lines appear for direct chat text.
 
-New text up to 8 KiB uses a ready direct LAN session. Text without a ready
+New text up to 8 KiB uses a ready direct LAN or Internet session. Text without a ready
 session and larger messages use WebSocket, as do edits, deletions and
 attachments. If direct delivery is unconfirmed, the outgoing text remains
 in local history and that send ends without a transport change.

@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -61,7 +62,23 @@ pub struct DirectTransport {
     attempt: Nonce,
     attempts: HashSet<Nonce>,
     cipher: SecureLanProbe,
-    lan_text: bool,
+    route: DirectRoute,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectRoute {
+    Lan,
+    Internet,
+}
+
+impl DirectRoute {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Lan => "lan",
+            Self::Internet => "internet",
+        }
+    }
 }
 
 impl DirectTransport {
@@ -71,7 +88,7 @@ impl DirectTransport {
         attempt: Nonce,
         routes: HashSet<(SocketAddr, Nonce)>,
         cipher: SecureLanProbe,
-        lan_text: bool,
+        route: DirectRoute,
     ) -> Self {
         // Simultaneous offers can produce two attempt IDs for the same route.
         let attempts = routes
@@ -84,7 +101,7 @@ impl DirectTransport {
             attempt,
             attempts,
             cipher,
-            lan_text,
+            route,
         }
     }
 
@@ -115,16 +132,12 @@ impl DirectTransport {
         let clock = Instant::now();
         let mut text_tick = time::interval(TEXT_INTERVAL);
         text_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-        let mut text = if self.lan_text {
-            match TextChannel::new() {
-                Ok(channel) => Some(channel),
-                Err(_) => {
-                    eprintln!("[p2p direct] peer={peer} text=closed reason=entropy_error");
-                    None
-                }
+        let mut text = match TextChannel::new() {
+            Ok(channel) => Some(channel),
+            Err(_) => {
+                eprintln!("[p2p direct] peer={peer} text=closed reason=entropy_error");
+                None
             }
-        } else {
-            None
         };
 
         loop {
@@ -155,8 +168,7 @@ impl DirectTransport {
                                 channel.send(&request.frame)
                             }
                         }
-                        None if self.lan_text => Err("The direct text channel closed. Run the encrypted LAN check again"),
-                        None => Err("Direct test text requires an encrypted LAN session"),
+                        None => Err("The direct text channel closed. Run the connection check again"),
                     };
                     if let (Ok(()), TextFrame::Message(message), Some(receipt)) =
                         (result, request.frame, request.receipt)
@@ -203,7 +215,7 @@ impl DirectTransport {
                                 Ok(reply) => {
                                     if !was_ready && channel.ready() {
                                         set_ready(ready, true, availability_changed);
-                                        eprintln!("[p2p direct] peer={peer} text=ready");
+                                        eprintln!("[p2p direct] peer={peer} text=ready route={}", self.route.as_str());
                                     }
                                     if let Some(reply) = reply {
                                         let _ = self.socket.send_to(&reply, self.address).await;
@@ -294,6 +306,7 @@ struct Session {
     task: JoinHandle<()>,
     outgoing: DirectSender,
     ready: Arc<AtomicBool>,
+    route: DirectRoute,
 }
 
 impl Drop for Session {
@@ -358,6 +371,7 @@ impl DirectSessions {
         let ready = Arc::new(AtomicBool::new(false));
         let task_ready = ready.clone();
         let availability_changed = self.availability_changed.clone();
+        let route = transport.route;
         eprintln!("[p2p direct] peer={peer} session=connecting");
         let task = tokio::spawn(async move {
             let reason = transport
@@ -387,6 +401,7 @@ impl DirectSessions {
                 task,
                 outgoing: DirectSender(outgoing),
                 ready,
+                route,
             },
         ) {
             eprintln!("[p2p direct] peer={peer} session=replaced");
@@ -405,12 +420,17 @@ impl DirectSessions {
             .map(|session| session.outgoing.clone())
     }
 
-    pub async fn ready_peers(&self) -> Vec<i64> {
+    pub async fn ready_peers(&self) -> Vec<(i64, DirectRoute)> {
         self.sessions
             .lock()
             .await
             .iter()
-            .filter_map(|(&peer, session)| session.ready.load(Ordering::Relaxed).then_some(peer))
+            .filter_map(|(&peer, session)| {
+                session
+                    .ready
+                    .load(Ordering::Relaxed)
+                    .then_some((peer, session.route))
+            })
             .collect()
     }
 
@@ -426,7 +446,7 @@ impl DirectSessions {
             .await
             .get(&peer)
             .map(|session| session.outgoing.clone())
-            .ok_or("Run the encrypted LAN check on both devices first")?;
+            .ok_or("Run the encrypted connection check on both devices first")?;
         outgoing
             .submit(TextFrame::Test { text }, None)
             .await
@@ -458,7 +478,7 @@ mod tests {
     use crate::db::{Database, LocalMsg};
     use crate::util::random_id;
 
-    async fn transport_pair(lan_text: bool) -> (DirectTransport, DirectTransport) {
+    async fn transport_pair(route: DirectRoute) -> (DirectTransport, DirectTransport) {
         let alice = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let bob = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let alice_address = alice.local_addr().unwrap();
@@ -472,7 +492,7 @@ mod tests {
                 alice_attempt,
                 HashSet::from([(bob_address, alice_attempt), (bob_address, bob_attempt)]),
                 SecureLanProbe::new(&[3; 32], 10, 20),
-                lan_text,
+                route,
             ),
             DirectTransport::new(
                 bob,
@@ -480,7 +500,7 @@ mod tests {
                 bob_attempt,
                 HashSet::from([(alice_address, alice_attempt), (alice_address, bob_attempt)]),
                 SecureLanProbe::new(&[3; 32], 20, 10),
-                lan_text,
+                route,
             ),
         )
     }
@@ -489,7 +509,7 @@ mod tests {
     async fn direct_lan_sessions_deliver_encrypted_text() {
         let alice = DirectSessions::default();
         let bob = DirectSessions::default();
-        let (alice_transport, bob_transport) = transport_pair(true).await;
+        let (alice_transport, bob_transport) = transport_pair(DirectRoute::Lan).await;
         let (alice_received, mut from_bob) = mpsc::unbounded_channel();
         let (bob_received, mut from_alice) = mpsc::unbounded_channel();
         tokio::join!(
@@ -511,7 +531,7 @@ mod tests {
             loop {
                 match sessions.send_test_text(peer, text.to_owned()).await {
                     Ok(()) => return,
-                    Err(error) if error == "Direct LAN text is not ready on both devices" => {
+                    Err(error) if error == "Direct text is not ready on both devices" => {
                         time::sleep(Duration::from_millis(25)).await;
                     }
                     Err(error) => panic!("unexpected send error: {error}"),
@@ -570,7 +590,7 @@ mod tests {
         let bob = DirectSessions::default();
         let alice_db = Database::open(Path::new(":memory:")).unwrap();
         let bob_db = Database::open(Path::new(":memory:")).unwrap();
-        let (alice_transport, bob_transport) = transport_pair(true).await;
+        let (alice_transport, bob_transport) = transport_pair(DirectRoute::Internet).await;
         let (alice_events, mut from_bob) = mpsc::unbounded_channel();
         let (bob_events, mut from_alice) = mpsc::unbounded_channel();
         let alice_store = alice_db.clone();
@@ -588,7 +608,7 @@ mod tests {
             let (alice_sender, bob_sender) =
                 tokio::join!(wait_for_sender(&alice, 20), wait_for_sender(&bob, 10));
             assert_eq!(alice_availability.recv().await, Some(()));
-            assert_eq!(alice.ready_peers().await, vec![20]);
+            assert_eq!(alice.ready_peers().await, vec![(20, DirectRoute::Internet)]);
             let alice_message = DirectMessage {
                 id: random_id(),
                 ts: 100,
@@ -662,7 +682,7 @@ mod tests {
     async fn simultaneous_sessions_stay_alive_and_release_their_sockets() {
         let alice = DirectSessions::default();
         let bob = DirectSessions::default();
-        let (first_alice, first_bob) = transport_pair(false).await;
+        let (first_alice, first_bob) = transport_pair(DirectRoute::Lan).await;
         let first_address = first_alice.socket.local_addr().unwrap();
         tokio::join!(
             alice.start(20, first_alice, |_| future::ready(false)),
@@ -670,7 +690,7 @@ mod tests {
         );
         let old_task = alice.sessions.lock().await[&20].task.abort_handle();
 
-        let (second_alice, second_bob) = transport_pair(false).await;
+        let (second_alice, second_bob) = transport_pair(DirectRoute::Lan).await;
         let second_address = second_alice.socket.local_addr().unwrap();
         tokio::join!(
             alice.start(20, second_alice, |_| future::ready(false)),
@@ -690,7 +710,7 @@ mod tests {
         time::sleep(IDLE_TIMEOUT + HEARTBEAT_INTERVAL).await;
         assert_eq!(alice.sessions.lock().await.len(), 1);
         assert_eq!(bob.sessions.lock().await.len(), 1);
-        assert!(alice.message_sender(20).await.is_none());
+        assert!(alice.message_sender(20).await.is_some());
 
         let current_task = alice.sessions.lock().await[&20].task.abort_handle();
         alice.close_matching(|peer| peer == 20).await;

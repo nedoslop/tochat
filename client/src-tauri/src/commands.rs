@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::crypto::{decode_psk, validate_secret, EncryptionConfig, EncryptionMethod};
 use crate::db::{Database, LocalMsg};
 use crate::p2p::{
-    check_connection, DirectMessage, DirectSender, LanProbe, SecureLanProbe, TextFrame,
+    check_connection, DirectMessage, DirectRoute, DirectSender, LanProbe, SecureLanProbe, TextFrame,
 };
 use crate::protocol::{ClientMsg, MessageKind, P2pSignal, UserStatus};
 use crate::state::{read_theme, theme_path, user_db_path, AppState};
@@ -64,7 +64,9 @@ pub async fn disconnect(state: State<'_, Arc<AppState>>) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn direct_chat_peers(state: State<'_, Arc<AppState>>) -> Result<Vec<i64>, String> {
+pub async fn direct_chat_peers(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<(i64, DirectRoute)>, String> {
     Ok(state.direct_sessions.ready_peers().await)
 }
 

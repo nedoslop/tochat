@@ -213,12 +213,11 @@ export function updateChatHeader() {
       statusEl.textContent = "blocked";
       statusEl.classList.remove("online", "away", "busy");
     } else if (!state.serverConnected) {
-      const direct = state.directPeers.has(state.currentPeer);
-      statusEl.textContent = direct
-        ? "Direct LAN · server disconnected"
-        : "Server disconnected";
+      const route = state.directPeers.get(state.currentPeer);
+      const label = route === "internet" ? "Direct Internet" : "Direct LAN";
+      statusEl.textContent = route ? `${label} · server disconnected` : "Server disconnected";
       statusEl.classList.remove("away", "busy");
-      statusEl.classList.toggle("online", direct);
+      statusEl.classList.toggle("online", Boolean(route));
     } else {
       const st = state.peerStatus[state.currentPeer];
       if (state.online.has(state.currentPeer)) {

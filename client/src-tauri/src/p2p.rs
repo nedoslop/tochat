@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 use tokio::time::{self, Instant, MissedTickBehavior};
 
 use crate::protocol::{ClientMsg, P2pSignal};
-pub use direct::{DirectSender, DirectSessions, DirectTransport};
+pub use direct::{DirectRoute, DirectSender, DirectSessions, DirectTransport};
 pub use secure::SecureLanProbe;
 use secure::SECURE_PACKET_SIZE;
 pub use text::{DirectMessage, TextFrame};
@@ -101,6 +101,11 @@ pub async fn check_connection(
             match stun::discover(&socket, server).await {
                 Ok(candidate) => {
                     eprintln!("[p2p {mode}] stun=public_mapping_received");
+                    if cfg!(debug_assertions) {
+                        eprintln!(
+                            "[p2p {mode}] stun_mapping local={local_address} public={candidate}"
+                        );
+                    }
                     Some(candidate)
                 }
                 Err(error) => {
@@ -161,7 +166,7 @@ pub async fn check_connection(
                 if let Some((address, attempt)) = confirmed_route {
                     return Ok(protection.map(|cipher| DirectTransport::new(
                         socket, address, attempt, routes, cipher,
-                        stun_candidate.is_none(),
+                        if stun_candidate.is_some() { DirectRoute::Internet } else { DirectRoute::Lan },
                     )));
                 }
                 if stun_candidate.is_some() {
@@ -197,6 +202,11 @@ pub async fn check_connection(
                 };
                 if added {
                     eprintln!("[p2p {mode}] signal=routes_added routes={}", routes.len());
+                    if cfg!(debug_assertions) {
+                        if let Some(remote) = signal.stun_candidate {
+                            eprintln!("[p2p {mode}] signal=remote_candidate advertised={remote}");
+                        }
+                    }
                 }
                 if added && signal.reply_to.is_none() {
                     let reply = P2pSignal {
@@ -224,13 +234,28 @@ pub async fn check_connection(
                     Err(error) => return Err(format!("P2P socket error: {error}")),
                 };
                 diagnostics.udp_received += 1;
-                if !routes.iter().any(|(candidate, _)| *candidate == address) {
+                if !routes.iter().any(|(candidate, _)| {
+                    *candidate == address || (stun_candidate.is_some() && candidate.ip() == address.ip())
+                }) {
                     continue;
                 }
                 diagnostics.candidate_datagrams += 1;
                 let Some((kind, nonce, echo)) = decode_probe(protection.as_ref(), &buffer[..size]) else { continue };
-                if !routes.contains(&(address, nonce)) || !matches!(kind, PROBE | ACK) {
+                if !matches!(kind, PROBE | ACK) {
                     continue;
+                }
+                if !routes.contains(&(address, nonce)) {
+                    // Some NATs change the source port when the socket talks to
+                    // the peer instead of STUN. Learn it only from an authenticated
+                    // probe with an advertised address and attempt.
+                    if stun_candidate.is_none() || (kind == ACK && echo != challenge)
+                        || !learn_internet_port(&mut routes, address, nonce)
+                    {
+                        continue;
+                    }
+                    if cfg!(debug_assertions) {
+                        eprintln!("[p2p {mode}] udp=peer_reflexive_candidate observed={address}");
+                    }
                 }
                 diagnostics.valid_packets += 1;
                 if kind == PROBE {
@@ -249,6 +274,25 @@ pub async fn check_connection(
             }
         }
     }
+}
+
+fn learn_internet_port(
+    routes: &mut HashSet<(SocketAddr, Nonce)>,
+    address: SocketAddr,
+    nonce: Nonce,
+) -> bool {
+    let SocketAddr::V4(source) = address else {
+        return false;
+    };
+    if routes.len() >= MAX_ROUTES
+        || !stun::is_public_candidate(source)
+        || !routes
+            .iter()
+            .any(|(candidate, attempt)| candidate.ip() == address.ip() && *attempt == nonce)
+    {
+        return false;
+    }
+    routes.insert((address, nonce))
 }
 
 fn encode_probe(
@@ -324,6 +368,28 @@ fn decode_packet(packet: &[u8]) -> Option<(u8, Nonce, Nonce)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internet_route_learns_a_new_port_for_the_same_address_and_attempt() {
+        let nonce = [3; 16];
+        let advertised = "8.8.8.8:4000".parse().unwrap();
+        let observed = "8.8.8.8:5000".parse().unwrap();
+        let mut routes = HashSet::from([(advertised, nonce)]);
+        assert!(!learn_internet_port(&mut routes, observed, [4; 16]));
+        assert!(!learn_internet_port(
+            &mut routes,
+            "1.1.1.1:5000".parse().unwrap(),
+            nonce
+        ));
+        assert!(learn_internet_port(&mut routes, observed, nonce));
+        assert!(routes.contains(&(observed, nonce)));
+        assert!(!learn_internet_port(&mut routes, observed, nonce));
+        for port in 6000..6010 {
+            let address = SocketAddr::new(advertised.ip(), port);
+            learn_internet_port(&mut routes, address, nonce);
+        }
+        assert_eq!(routes.len(), MAX_ROUTES);
+    }
 
     #[test]
     fn probe_timeouts_identify_the_last_reached_stage() {
