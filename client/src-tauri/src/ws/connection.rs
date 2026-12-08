@@ -13,7 +13,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, StatusCode};
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use crate::db::Database;
 use crate::protocol::{
@@ -84,6 +84,7 @@ struct Credentials {
     url: String,
     authorization: HeaderValue,
     turn_enabled: bool,
+    tls: Arc<rustls::ClientConfig>,
 }
 
 struct Login {
@@ -132,6 +133,7 @@ pub async fn connect(
         url: to_ws_url(&base_url)?,
         authorization,
         turn_enabled: state.turn_credentials.is_some(),
+        tls: Arc::clone(crate::tls::client_config()),
     };
     let id = state.ws_counter.fetch_add(1, Ordering::Relaxed);
     {
@@ -234,20 +236,25 @@ async fn authenticate(credentials: &Credentials) -> Result<Authenticated, Connec
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_WS_MESSAGE_BYTES));
-        let (mut socket, _) =
-            tokio_tungstenite::connect_async_with_config(request, Some(config), false)
-                .await
-                .map_err(|error| match error {
-                    WebSocketError::Http(response)
-                        if matches!(
-                            response.status(),
-                            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
-                        ) =>
-                    {
-                        ConnectError::Rejected
-                    }
-                    other => ConnectError::Unavailable(format!("ws connect failed: {other}")),
-                })?;
+        let connector = Connector::Rustls(Arc::clone(&credentials.tls));
+        let (mut socket, _) = tokio_tungstenite::connect_async_tls_with_config(
+            request,
+            Some(config),
+            false,
+            Some(connector),
+        )
+        .await
+        .map_err(|error| match error {
+            WebSocketError::Http(response)
+                if matches!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                ) =>
+            {
+                ConnectError::Rejected
+            }
+            other => ConnectError::Unavailable(format!("ws connect failed: {other}")),
+        })?;
         while let Some(Ok(message)) = socket.next().await {
             match message {
                 Message::Text(payload) => {
@@ -311,21 +318,15 @@ fn install_socket(
                 .as_ref()
                 .is_some_and(|credentials| credentials.server == endpoint.server)
         });
-    let local_ipv4 = match connection.socket.get_ref() {
-        MaybeTlsStream::Plain(tcp) => {
-            tcp.local_addr()
-                .ok()
-                .and_then(|address| match address.ip().to_canonical() {
-                    IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
-                    _ => None,
-                })
-        }
-        _ => None,
-    };
-    let remote = match connection.socket.get_ref() {
-        MaybeTlsStream::Plain(tcp) => tcp.peer_addr().ok(),
-        _ => None,
-    };
+    let tcp = connection.socket.get_ref().get_ref();
+    let local_ipv4 = tcp
+        .local_addr()
+        .ok()
+        .and_then(|address| match address.ip().to_canonical() {
+            IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => Some(ip),
+            _ => None,
+        });
+    let remote = tcp.peer_addr().ok();
     let mut route = RouteMonitor::new(remote);
     let (mut sink, mut source) = connection.socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ClientMsg>();
@@ -569,6 +570,100 @@ fn to_ws_url(base: &str) -> Result<String, String> {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::handshake::server::Request;
+
+    #[tokio::test]
+    async fn wss_checks_certificate_and_hostname_on_login_and_reconnect() {
+        let (acceptor, trusted) = crate::tls::tests::test_tls();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let port = address.port();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                assert!(acceptor.accept(tcp).await.is_err());
+            }
+            for _ in 0..2 {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let tls = acceptor.accept(tcp).await.unwrap();
+                let mut socket =
+                    tokio_tungstenite::accept_hdr_async(tls, |request: &Request, response| {
+                        assert_eq!(request.uri().path(), "/login");
+                        assert_eq!(request.headers()["authorization"], "test:test");
+                        assert_eq!(request.headers()[P2P_VERSION_HEADER], "1");
+                        Ok(response)
+                    })
+                    .await
+                    .unwrap();
+                let auth = json!({
+                    "type": "auth_ok",
+                    "user_id": 42,
+                    "username": "test",
+                    "last_seen": 0,
+                    "p2p_version": 1,
+                    "stun_server": "192.0.2.1:3478",
+                });
+                socket
+                    .send(Message::Text(auth.to_string().into()))
+                    .await
+                    .unwrap();
+                socket.close(None).await.unwrap();
+            }
+        });
+        let url = to_ws_url(&format!("https://localhost:{port}")).unwrap();
+        let mut credentials = Credentials {
+            url: url.clone(),
+            authorization: HeaderValue::from_static("test:test"),
+            turn_enabled: false,
+            tls: Arc::clone(crate::tls::client_config()),
+        };
+        assert!(matches!(
+            authenticate(&credentials).await,
+            Err(ConnectError::Unavailable(message)) if message.starts_with("ws connect failed")
+        ));
+        credentials.url = to_ws_url(&format!("https://{address}")).unwrap();
+        credentials.tls = Arc::new(trusted);
+        assert!(matches!(
+            authenticate(&credentials).await,
+            Err(ConnectError::Unavailable(message)) if message.starts_with("ws connect failed")
+        ));
+
+        credentials.url = url;
+        let mut first = authenticate(&credentials)
+            .await
+            .map_err(ConnectError::message)
+            .unwrap();
+        assert_eq!(first.user_id, 42);
+        assert_eq!(
+            first.socket.get_ref().get_ref().peer_addr().unwrap(),
+            address
+        );
+        assert!(matches!(
+            first.socket.next().await,
+            Some(Ok(Message::Close(_)))
+        ));
+        let (_login, current) = watch::channel(7);
+        let (_network, network) = watch::channel(());
+        let reconnected = time::timeout(
+            Duration::from_secs(8),
+            wait_for_reconnect(
+                &credentials,
+                7,
+                current,
+                network,
+                RouteMonitor::new(Some(address)),
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .map_err(ConnectError::message)
+        .unwrap();
+        assert_eq!(reconnected.user_id, first.user_id);
+        assert_eq!(reconnected.p2p_version, Some(P2P_VERSION));
+        assert_eq!(reconnected.stun_server, first.stun_server);
+        server.await.unwrap();
+    }
 
     #[tokio::test]
     async fn reconnect_retries_and_accepts_a_server_without_p2p() {
@@ -579,6 +674,7 @@ mod tests {
             url: format!("ws://{address}/login"),
             authorization: HeaderValue::from_static("test:test"),
             turn_enabled: false,
+            tls: Arc::clone(crate::tls::client_config()),
         };
         let (_login, current) = watch::channel(7);
         let (_network, network) = watch::channel(());
@@ -619,6 +715,7 @@ mod tests {
             url: format!("ws://{}/login", listener.local_addr().unwrap()),
             authorization: HeaderValue::from_static("test:test"),
             turn_enabled: false,
+            tls: Arc::clone(crate::tls::client_config()),
         };
         let (_login, current) = watch::channel(7);
         let (restored, network) = watch::channel(());
@@ -666,6 +763,7 @@ mod tests {
             url: format!("ws://{address}/login"),
             authorization: HeaderValue::from_static("test:test"),
             turn_enabled: false,
+            tls: Arc::clone(crate::tls::client_config()),
         };
         let (_login, current) = watch::channel(7);
         let (_window, network) = watch::channel(());
@@ -715,6 +813,7 @@ mod tests {
             url: "ws://127.0.0.1:1/login".into(),
             authorization: HeaderValue::from_static("test:test"),
             turn_enabled: false,
+            tls: Arc::clone(crate::tls::client_config()),
         };
         let (login, current) = watch::channel(7);
         let (_network, network) = watch::channel(());

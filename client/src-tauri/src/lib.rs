@@ -8,6 +8,7 @@ mod p2p;
 mod protocol;
 mod sound;
 mod state;
+mod tls;
 mod util;
 mod ws;
 

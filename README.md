@@ -394,6 +394,15 @@ messages in both directions. Stop the test ToChat and send two new messages
 while coturn remains active. Check for **TURN relay · server disconnected**,
 delivery confirmations, and a single history entry for each message.
 
+## HTTPS and WSS
+
+For remote sign-in, serve ToChat behind a TLS reverse proxy with a publicly
+trusted certificate. Forward POST `/register` and the WebSocket upgrade on
+GET `/login` to ToChat. Set **Server URL** to `https://chat.example.com`.
+The client validates the certificate and hostname, and uses `wss://` for
+WebSocket. Enter the final URL because registration does not follow redirects.
+HTTP can still be used with test accounts on a local server.
+
 ## Release preparation
 
 Remove the temporary P2P logs before packaging the release, including the

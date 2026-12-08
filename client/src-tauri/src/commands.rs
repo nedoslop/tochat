@@ -29,7 +29,8 @@ const SYNC_OVERLAP_MS: i64 = 10_000;
 #[tauri::command]
 pub async fn register(base_url: String, username: String, password: String) -> Result<(), String> {
     let url = format!("{}/register", base_url.trim().trim_end_matches('/'));
-    let client = reqwest::Client::new();
+    let client = crate::tls::registration_client(crate::tls::client_config())
+        .map_err(|e| format!("network setup error: {e}"))?;
     let resp = client
         .post(&url)
         .json(&json!({ "username": username, "password": password }))
