@@ -8,7 +8,6 @@ mod secure;
 mod stun;
 #[path = "p2p/text.rs"]
 mod text;
-#[cfg(test)]
 #[path = "p2p/turn.rs"]
 mod turn;
 
@@ -22,11 +21,13 @@ use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::{self, Instant, MissedTickBehavior};
 
-use crate::protocol::{ClientMsg, P2pSignal};
+use crate::protocol::{ClientMsg, P2pSignal, TurnEndpoint};
+use direct::DatagramSocket;
 pub use direct::{DirectRoute, DirectSender, DirectSessions, DirectTransport};
 pub use secure::SecureLanProbe;
 use secure::SECURE_PACKET_SIZE;
 pub use text::{DirectMessage, TextFrame};
+pub use turn::TurnCredentials;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
@@ -43,8 +44,29 @@ pub type PeerSignal = (u64, P2pSignal);
 
 pub struct LanProbe {
     pub peer: i64,
-    pub internet: bool,
     pub signals: mpsc::Sender<PeerSignal>,
+}
+
+pub enum ProbeNetwork<'a> {
+    Lan(Ipv4Addr),
+    Internet {
+        local_ip: Ipv4Addr,
+        stun: SocketAddrV4,
+    },
+    Turn {
+        endpoint: TurnEndpoint,
+        credentials: &'a TurnCredentials,
+    },
+}
+
+pub fn signal_route(signal: &P2pSignal) -> DirectRoute {
+    if signal.turn_candidate.is_some() {
+        DirectRoute::Turn
+    } else if signal.stun_candidate.is_some() {
+        DirectRoute::Internet
+    } else {
+        DirectRoute::Lan
+    }
 }
 
 #[derive(Default)]
@@ -87,51 +109,71 @@ impl ProbeDiagnostics {
 }
 
 pub async fn check_connection(
-    local_ip: Ipv4Addr,
+    network: ProbeNetwork<'_>,
     peer: i64,
     protection: Option<SecureLanProbe>,
-    stun_server: Option<SocketAddrV4>,
     ws: mpsc::UnboundedSender<ClientMsg>,
     mut signals: mpsc::Receiver<(u64, P2pSignal)>,
 ) -> Result<Option<DirectTransport>, String> {
-    if stun_server.is_some() && protection.is_none() {
-        return Err("Internet P2P checks require a chat pre-shared key".into());
+    let route = match &network {
+        ProbeNetwork::Lan(_) => DirectRoute::Lan,
+        ProbeNetwork::Internet { .. } => DirectRoute::Internet,
+        ProbeNetwork::Turn { .. } => DirectRoute::Turn,
+    };
+    if route != DirectRoute::Lan && protection.is_none() {
+        return Err("Internet and TURN checks require a chat pre-shared key".into());
     }
-    let mode = match (stun_server.is_some(), protection.is_some()) {
-        (true, _) => "internet",
-        (false, true) => "encrypted-lan",
-        (false, false) => "lan",
+    let mode = match (route, protection.is_some()) {
+        (DirectRoute::Turn, _) => "turn",
+        (DirectRoute::Internet, _) => "internet",
+        (DirectRoute::Lan, true) => "encrypted-lan",
+        (DirectRoute::Lan, false) => "lan",
     };
     eprintln!("[p2p {mode}] check=started");
-    let socket = UdpSocket::bind(SocketAddrV4::new(local_ip, 0))
-        .await
-        .map_err(|error| format!("Could not open a P2P socket: {error}"))?;
-    let local_address = socket.local_addr().map_err(|error| error.to_string())?;
-    let stun_candidate = match stun_server {
-        Some(server) => {
+    let (socket, stun_candidate, turn_candidate, turn_endpoint) = match network {
+        ProbeNetwork::Lan(ip) => (bind_probe(ip).await?.into(), None, None, None),
+        ProbeNetwork::Internet { local_ip, stun } => {
+            let socket = bind_probe(local_ip).await?;
             eprintln!("[p2p {mode}] stun=started");
-            match stun::discover(&socket, server).await {
-                Ok(candidate) => {
-                    eprintln!("[p2p {mode}] stun=public_mapping_received");
-                    if cfg!(debug_assertions) {
-                        eprintln!(
-                            "[p2p {mode}] stun_mapping local={local_address} public={candidate}"
-                        );
-                    }
-                    Some(candidate)
-                }
-                Err(error) => {
-                    eprintln!("[p2p {mode}] stun=failed reason={error}");
-                    return Err(error);
+            let candidate = stun::discover(&socket, stun).await.inspect_err(|error| {
+                eprintln!("[p2p {mode}] stun=failed reason={error}");
+            })?;
+            eprintln!("[p2p {mode}] stun=public_mapping_received");
+            if cfg!(debug_assertions) {
+                if let Ok(local_address) = socket.local_addr() {
+                    eprintln!("[p2p {mode}] stun_mapping local={local_address} public={candidate}");
                 }
             }
+            (socket.into(), Some(candidate), None, None)
         }
-        None => None,
+        ProbeNetwork::Turn {
+            endpoint,
+            credentials,
+        } => {
+            if endpoint.server != credentials.server {
+                return Err("TURN credentials are configured for a different listener".into());
+            }
+            let relay = turn::TurnSocket::allocate(credentials)
+                .await
+                .map_err(|_| "Could not allocate a TURN relay")?;
+            let SocketAddr::V4(address) = relay.address() else {
+                return Err("The TURN relay must use IPv4".into());
+            };
+            if !endpoint.permits(address) {
+                return Err("The TURN server returned an address outside its relay range".into());
+            }
+            (
+                DatagramSocket::Turn(relay),
+                None,
+                Some(address),
+                Some(endpoint),
+            )
+        }
     };
-    let candidates = if stun_candidate.is_some() {
-        Vec::new()
+    let candidates = if route == DirectRoute::Lan {
+        vec![socket.local_addr().map_err(|error| error.to_string())?]
     } else {
-        vec![local_address]
+        Vec::new()
     };
     let nonce = random_nonce()?;
     // The challenge stays off the signaling channel and must come back via UDP.
@@ -143,6 +185,7 @@ pub async fn check_connection(
         candidates: candidates.clone(),
         secure,
         stun_candidate,
+        turn_candidate,
         reply_to: None,
     };
     ws.send(ClientMsg::P2pSignal {
@@ -178,8 +221,11 @@ pub async fn check_connection(
                 if let Some((address, attempt)) = confirmed_route {
                     return Ok(protection.map(|cipher| DirectTransport::new(
                         socket, address, attempt, routes, cipher,
-                        if stun_candidate.is_some() { DirectRoute::Internet } else { DirectRoute::Lan },
+                        route,
                     )));
+                }
+                if route == DirectRoute::Turn {
+                    return Err("No authenticated reply through TURN".into());
                 }
                 if stun_candidate.is_some() {
                     return Err("No direct Internet P2P reply. Run the same check on both devices.".into());
@@ -197,7 +243,7 @@ pub async fn check_connection(
                     eprintln!("[p2p {mode}] signal=peer_signal_received");
                 }
                 diagnostics.peer_signals += 1;
-                if signal.secure.unwrap_or(false) != protection.is_some() {
+                if signal_route(&signal) != route || signal.secure.unwrap_or(false) != protection.is_some() {
                     continue;
                 }
                 let mut remote_nonce = [0; 16];
@@ -206,11 +252,18 @@ pub async fn check_connection(
                 {
                     continue;
                 }
-                let added = match (stun_candidate, signal.stun_candidate) {
-                    (None, None) => add_routes(&mut routes, signal.candidates, remote_nonce),
-                    (Some(local), Some(remote)) if remote != local && routes.len() < MAX_ROUTES
-                        && stun::is_public_candidate(remote) => routes.insert((remote.into(), remote_nonce)),
-                    _ => false,
+                let added = match route {
+                    DirectRoute::Lan => add_routes(&mut routes, signal.candidates, remote_nonce),
+                    DirectRoute::Internet => signal.stun_candidate.is_some_and(|remote| {
+                        Some(remote) != stun_candidate && routes.len() < MAX_ROUTES
+                            && stun::is_public_candidate(remote)
+                            && routes.insert((remote.into(), remote_nonce))
+                    }),
+                    DirectRoute::Turn => signal.turn_candidate.is_some_and(|remote| {
+                        Some(remote) != turn_candidate && routes.len() < MAX_ROUTES
+                            && turn_endpoint.is_some_and(|endpoint| endpoint.permits(remote))
+                            && routes.insert((remote.into(), remote_nonce))
+                    }),
                 };
                 if added {
                     eprintln!("[p2p {mode}] signal=routes_added routes={}", routes.len());
@@ -226,6 +279,7 @@ pub async fn check_connection(
                         candidates: candidates.clone(),
                         secure,
                         stun_candidate,
+                        turn_candidate,
                         reply_to: Some(from_session),
                     };
                     ws.send(ClientMsg::P2pSignal { to: peer, signal: reply })
@@ -286,6 +340,12 @@ pub async fn check_connection(
             }
         }
     }
+}
+
+async fn bind_probe(ip: Ipv4Addr) -> Result<UdpSocket, String> {
+    UdpSocket::bind(SocketAddrV4::new(ip, 0))
+        .await
+        .map_err(|error| format!("Could not open a P2P socket: {error}"))
 }
 
 fn learn_internet_port(

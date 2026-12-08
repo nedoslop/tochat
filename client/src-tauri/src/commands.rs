@@ -10,7 +10,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::crypto::{decode_psk, validate_secret, EncryptionConfig, EncryptionMethod};
 use crate::db::{Database, DeliveryRoute, LocalMsg};
 use crate::p2p::{
-    check_connection, DirectMessage, DirectRoute, DirectSender, LanProbe, PeerSignal,
+    check_connection, DirectMessage, DirectRoute, DirectSender, LanProbe, PeerSignal, ProbeNetwork,
     SecureLanProbe, TextFrame,
 };
 use crate::protocol::{ClientMsg, MessageKind, P2pSignal, UserStatus};
@@ -196,7 +196,11 @@ pub async fn check_lan_connection(
         state.inner(),
         peer,
         secure.unwrap_or(false),
-        internet.unwrap_or(false),
+        if internet.unwrap_or(false) {
+            DirectRoute::Internet
+        } else {
+            DirectRoute::Lan
+        },
         false,
         None,
     )
@@ -207,7 +211,7 @@ async fn run_transport_probe(
     state: &Arc<AppState>,
     peer: i64,
     secure: bool,
-    internet: bool,
+    route: DirectRoute,
     automatic: bool,
     offer: Option<PeerSignal>,
 ) -> Result<(), String> {
@@ -222,7 +226,7 @@ async fn run_transport_probe(
         return Err("Select a chat with another user".into());
     }
     let encryption = state.encryption.read().await;
-    let protection = if internet || secure {
+    let protection = if route != DirectRoute::Lan || secure {
         let config = encryption.get_config(peer);
         let key = config
             .secret
@@ -235,7 +239,7 @@ async fn run_transport_probe(
         None
     };
 
-    let (ip, stun_server, outbound, registration, incoming) = {
+    let (network, outbound, registration, incoming) = {
         let mut ws = state.ws.lock().await;
         let session = ws.as_mut().ok_or_else(|| "Not connected".to_string())?;
         if automatic && !state.lan_discovery.lock().await.is_current_task() {
@@ -244,52 +248,57 @@ async fn run_transport_probe(
         if !session.p2p_ready {
             return Err("P2P is not available on this connection".into());
         }
-        let stun_server = if internet {
-            Some(
-                session
+        let network = match route {
+            DirectRoute::Lan => {
+                ProbeNetwork::Lan(session.local_ipv4.filter(|ip| ip.is_private()).ok_or(
+                    "No private IPv4 address on this connection. Use the server's LAN address.",
+                )?)
+            }
+            DirectRoute::Internet => ProbeNetwork::Internet {
+                local_ip: session
+                    .local_ipv4
+                    .ok_or("Connect over IPv4 to check Internet P2P")?,
+                stun: session
                     .stun_server
-                    .ok_or_else(|| "The server has not configured STUN".to_string())?,
-            )
-        } else {
-            None
+                    .ok_or("The server has not configured STUN")?,
+            },
+            DirectRoute::Turn => ProbeNetwork::Turn {
+                endpoint: session
+                    .turn_endpoint
+                    .ok_or("TURN is unavailable for this connection")?,
+                credentials: state
+                    .turn_credentials
+                    .as_ref()
+                    .ok_or("Configure TURN credentials")?,
+            },
         };
-        let ip = session
-            .local_ipv4
-            .filter(|ip| internet || ip.is_private())
-            .ok_or_else(|| {
-                if internet {
-                    "Connect to the server over IPv4 to check Internet P2P".to_string()
-                } else {
-                    "No private IPv4 address on this connection. Use the server's LAN address."
-                        .to_string()
-                }
-            })?;
         if session
-            .lan_probe
-            .as_ref()
+            .p2p_probes
+            .get(&route)
             .is_some_and(|probe| !probe.signals.is_closed())
         {
-            return Err("A LAN check is already running".into());
+            return Err("A check on this route is already running".into());
         }
         let (signals, incoming) = mpsc::channel(8);
         let registration = signals.downgrade();
         if let Some(offer) = offer {
             let _ = signals.try_send(offer);
         }
-        session.lan_probe = Some(LanProbe {
-            peer,
-            internet,
-            signals,
-        });
-        (ip, stun_server, session.tx.clone(), registration, incoming)
+        session.p2p_probes.insert(route, LanProbe { peer, signals });
+        (network, session.tx.clone(), registration, incoming)
     };
 
     drop(encryption);
-    let result = check_connection(ip, peer, protection, stun_server, outbound, incoming).await;
+    let result = tokio::time::timeout(
+        Duration::from_secs(30),
+        check_connection(network, peer, protection, outbound, incoming),
+    )
+    .await
+    .unwrap_or_else(|_| Err("P2P route check timed out".into()));
     let mut ws = state.ws.lock().await;
     // A close or a newer check can invalidate this attempt before handoff.
     let Some(session) = ws.as_mut().filter(|session| {
-        session.lan_probe.as_ref().is_some_and(|probe| {
+        session.p2p_probes.get(&route).is_some_and(|probe| {
             registration
                 .upgrade()
                 .is_some_and(|sender| sender.same_channel(&probe.signals))
@@ -297,7 +306,7 @@ async fn run_transport_probe(
     }) else {
         return Err("P2P check was cancelled".into());
     };
-    session.lan_probe = None;
+    session.p2p_probes.remove(&route);
     if let Some(transport) = result? {
         // Serialize the automatic handoff with chat changes and peer blocking.
         let discovery = if automatic {
@@ -372,15 +381,26 @@ pub async fn set_auto_lan_peer(
 
     let db = state.active_db().await?;
     let weak = Arc::downgrade(state.inner());
-    let (offers, incoming) = mpsc::channel(4);
+    let (internet_offers, internet_incoming) = mpsc::channel(4);
+    let (turn_offers, turn_incoming) = mpsc::channel(4);
     let task = tokio::spawn(async move {
         tokio::join!(
             run_lan_discovery(&weak, &db, &key, session_id, local_id, peer),
-            run_internet_discovery(&weak, local_id, peer, incoming),
+            run_wan_discovery(
+                &weak,
+                local_id,
+                peer,
+                DirectRoute::Internet,
+                internet_incoming
+            ),
+            run_wan_discovery(&weak, local_id, peer, DirectRoute::Turn, turn_incoming),
         );
     });
     discovery.task = Some((peer, task));
-    discovery.internet_offers = Some(offers);
+    discovery
+        .wan_offers
+        .insert(DirectRoute::Internet, internet_offers);
+    discovery.wan_offers.insert(DirectRoute::Turn, turn_offers);
     Ok(())
 }
 
@@ -401,7 +421,7 @@ async fn run_lan_discovery(
             .await;
         let max_delay = if state
             .direct_sessions
-            .has_session(peer, DirectRoute::Internet)
+            .has_route_at_least(peer, DirectRoute::Turn)
             .await
         {
             Duration::from_secs(4)
@@ -434,14 +454,28 @@ async fn run_lan_discovery(
     }
 }
 
-async fn run_internet_discovery(
+async fn run_wan_discovery(
     weak: &Weak<AppState>,
     local_id: i64,
     peer: i64,
+    route: DirectRoute,
     mut incoming: mpsc::Receiver<PeerSignal>,
 ) {
-    // Let LAN discovery run first. A single initiator keeps retries bounded.
-    let first_wait = Duration::from_secs(3);
+    // Give LAN first chance, then a direct Internet probe. A single
+    // initiator per route bounds retries while the other side listens.
+    let first_wait = if route == DirectRoute::Turn {
+        let Some(state) = weak.upgrade() else { return };
+        let ws = state.ws.lock().await;
+        let Some(session) = ws
+            .as_ref()
+            .filter(|session| session.turn_endpoint.is_some())
+        else {
+            return;
+        };
+        Duration::from_secs(if session.stun_server.is_some() { 24 } else { 3 })
+    } else {
+        Duration::from_secs(3)
+    };
     let mut delay = first_wait;
     loop {
         let offer = tokio::select! {
@@ -452,20 +486,12 @@ async fn run_internet_discovery(
             _ = tokio::time::sleep(delay), if local_id < peer => None,
         };
         let Some(state) = weak.upgrade() else { return };
-        if state
-            .direct_sessions
-            .has_session(peer, DirectRoute::Lan)
-            .await
-            || state
-                .direct_sessions
-                .has_session(peer, DirectRoute::Internet)
-                .await
-        {
+        if state.direct_sessions.has_route_at_least(peer, route).await {
             delay = first_wait;
             continue;
         }
 
-        let _ = run_transport_probe(&state, peer, true, true, true, offer).await;
+        let _ = run_transport_probe(&state, peer, true, route, true, offer).await;
         delay = (delay * 2).min(Duration::from_secs(30));
         // Offers collected during a probe refer to sockets from before that probe.
         for _ in 0..incoming.len() {
@@ -479,7 +505,6 @@ impl From<DirectRoute> for DeliveryRoute {
         match route {
             DirectRoute::Lan => Self::Lan,
             DirectRoute::Internet => Self::Internet,
-            #[cfg(test)]
             DirectRoute::Turn => Self::Turn,
         }
     }

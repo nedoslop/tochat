@@ -1,5 +1,5 @@
 use crate::db::Database;
-use crate::protocol::{ServerMsg, UserStatus};
+use crate::protocol::{ServerMsg, TurnEndpoint, UserStatus};
 use dashmap::DashMap;
 use std::{net::SocketAddrV4, sync::Arc};
 use tokio::sync::mpsc;
@@ -11,12 +11,14 @@ pub struct OnlineSession {
     pub session_id: u64,
     pub status: UserStatus,
     pub p2p_version: Option<u16>,
+    pub turn_ready: bool,
 }
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
     pub stun_server: Option<SocketAddrV4>,
+    pub turn_endpoint: Option<TurnEndpoint>,
     /// Per-user list of active sessions (multi-device).
     pub online: Arc<DashMap<i64, Vec<OnlineSession>>>,
     /// Last known status per user; survives reconnects, cleared on restart.
@@ -53,6 +55,7 @@ impl AppState {
         user_id: i64,
         target_session: Option<u64>,
         version: u16,
+        requires_turn: bool,
         msg: ServerMsg,
     ) {
         let Some(sessions) = self.online.get(&user_id) else {
@@ -60,6 +63,7 @@ impl AppState {
         };
         for session in sessions.iter().filter(|session| {
             session.p2p_version == Some(version)
+                && (!requires_turn || session.turn_ready)
                 && target_session.is_none_or(|id| id == session.session_id)
         }) {
             let _ = session.tx.send(msg.clone());

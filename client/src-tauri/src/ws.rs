@@ -1,4 +1,5 @@
 use crate::db::{DeliveryRoute, LocalMsg, MsgRow};
+use crate::p2p::{signal_route, DirectRoute};
 use crate::protocol::{ClientMsg, ServerMsg, StoredMsg, UserStatus};
 use crate::sound::play_notification_chirp;
 use crate::state::AppState;
@@ -23,7 +24,7 @@ async fn close_p2p(state: &AppState, session_id: u64, matches_peer: impl Fn(i64)
     let Some(session) = ws.as_mut().filter(|session| session.id == session_id) else {
         return false;
     };
-    session.cancel_lan_probe(&matches_peer);
+    session.cancel_p2p_probes(&matches_peer);
     state.close_direct_sessions(matches_peer).await;
     true
 }
@@ -54,19 +55,29 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64
             else {
                 return;
             };
-            if let Some(probe) = session.lan_probe.as_ref().filter(|probe| {
-                probe.peer == from
-                    && probe.internet == signal.stun_candidate.is_some()
-                    && !probe.signals.is_closed()
-            }) {
+            let route = signal_route(&signal);
+            if route == DirectRoute::Turn
+                && !signal.turn_candidate.is_some_and(|address| {
+                    session
+                        .turn_endpoint
+                        .is_some_and(|endpoint| endpoint.permits(address))
+                })
+            {
+                return;
+            }
+            if let Some(probe) = session
+                .p2p_probes
+                .get(&route)
+                .filter(|probe| probe.peer == from && !probe.signals.is_closed())
+            {
                 let _ = probe.signals.try_send((from_session, signal.clone()));
-            } else if signal.secure == Some(true)
-                && signal.stun_candidate.is_some()
+            } else if route != DirectRoute::Lan
+                && signal.secure == Some(true)
                 && signal.reply_to.is_none()
             {
                 let active = state.lan_discovery.lock().await;
                 if active.task.as_ref().is_some_and(|(peer, _)| *peer == from) {
-                    if let Some(offers) = &active.internet_offers {
+                    if let Some(offers) = active.wan_offers.get(&route) {
                         let _ = offers.try_send((from_session, signal.clone()));
                     }
                 }
@@ -203,7 +214,7 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64
             let mut discovery = state.lan_discovery.lock().await;
             discovery.blocked = users.iter().map(|user| user.id).collect();
             let blocked = |peer| users.iter().any(|user| user.id == peer);
-            session.cancel_lan_probe(blocked);
+            session.cancel_p2p_probes(blocked);
             discovery.cancel(blocked);
             state.direct_sessions.close_matching(blocked).await;
             drop(discovery);

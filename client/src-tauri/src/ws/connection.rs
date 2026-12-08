@@ -16,7 +16,10 @@ use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::db::Database;
-use crate::protocol::{ClientMsg, ServerMsg, UserStatus, P2P_VERSION, P2P_VERSION_HEADER};
+use crate::protocol::{
+    ClientMsg, ServerMsg, TurnEndpoint, UserStatus, P2P_VERSION, P2P_VERSION_HEADER,
+    TURN_CAPABILITY_HEADER,
+};
 use crate::state::{user_db_path, AppState, Me, WsSession};
 
 use super::handle_server_msg;
@@ -80,6 +83,7 @@ fn route_source(remote: SocketAddr) -> Option<IpAddr> {
 struct Credentials {
     url: String,
     authorization: HeaderValue,
+    turn_enabled: bool,
 }
 
 struct Login {
@@ -96,6 +100,7 @@ struct Authenticated {
     last_seen: i64,
     p2p_version: Option<u16>,
     stun_server: Option<SocketAddrV4>,
+    turn_endpoint: Option<TurnEndpoint>,
 }
 
 enum ConnectError {
@@ -126,6 +131,7 @@ pub async fn connect(
     let credentials = Credentials {
         url: to_ws_url(&base_url)?,
         authorization,
+        turn_enabled: state.turn_credentials.is_some(),
     };
     let id = state.ws_counter.fetch_add(1, Ordering::Relaxed);
     {
@@ -194,7 +200,7 @@ async fn shutdown_current_session(state: &AppState) {
         old
     };
     let Some(mut session) = old else { return };
-    session.lan_probe = None;
+    session.p2p_probes.clear();
     drop(session.tx);
     session.reader.abort();
     if time::timeout(Duration::from_millis(500), &mut session.writer)
@@ -220,6 +226,11 @@ async fn authenticate(credentials: &Credentials) -> Result<Authenticated, Connec
         request
             .headers_mut()
             .insert(P2P_VERSION_HEADER, HeaderValue::from(P2P_VERSION));
+        if credentials.turn_enabled {
+            request
+                .headers_mut()
+                .insert(TURN_CAPABILITY_HEADER, HeaderValue::from_static("1"));
+        }
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_WS_MESSAGE_BYTES));
@@ -246,6 +257,7 @@ async fn authenticate(credentials: &Credentials) -> Result<Authenticated, Connec
                         last_seen,
                         p2p_version,
                         stun_server,
+                        turn_endpoint,
                     }) = serde_json::from_str(&payload)
                     else {
                         return Err(ConnectError::Unavailable(
@@ -259,6 +271,7 @@ async fn authenticate(credentials: &Credentials) -> Result<Authenticated, Connec
                         last_seen,
                         p2p_version,
                         stun_server,
+                        turn_endpoint,
                     });
                 }
                 Message::Ping(data) => {
@@ -290,6 +303,14 @@ fn install_socket(
         .p2p_version
         .filter(|&version| version == P2P_VERSION);
     let stun_server = p2p_version.and(connection.stun_server);
+    let turn_endpoint = p2p_version
+        .and(connection.turn_endpoint)
+        .filter(|endpoint| {
+            state
+                .turn_credentials
+                .as_ref()
+                .is_some_and(|credentials| credentials.server == endpoint.server)
+        });
     let local_ipv4 = match connection.socket.get_ref() {
         MaybeTlsStream::Plain(tcp) => {
             tcp.local_addr()
@@ -439,7 +460,8 @@ fn install_socket(
         p2p_ready: p2p_version.is_some(),
         local_ipv4,
         stun_server,
-        lan_probe: None,
+        turn_endpoint,
+        p2p_probes: Default::default(),
         profile_lookups: Default::default(),
         pending_requested: true,
         reader,
@@ -556,6 +578,7 @@ mod tests {
         let credentials = Credentials {
             url: format!("ws://{address}/login"),
             authorization: HeaderValue::from_static("test:test"),
+            turn_enabled: false,
         };
         let (_login, current) = watch::channel(7);
         let (_network, network) = watch::channel(());
@@ -595,6 +618,7 @@ mod tests {
         let credentials = Credentials {
             url: format!("ws://{}/login", listener.local_addr().unwrap()),
             authorization: HeaderValue::from_static("test:test"),
+            turn_enabled: false,
         };
         let (_login, current) = watch::channel(7);
         let (restored, network) = watch::channel(());
@@ -641,6 +665,7 @@ mod tests {
         let credentials = Credentials {
             url: format!("ws://{address}/login"),
             authorization: HeaderValue::from_static("test:test"),
+            turn_enabled: false,
         };
         let (_login, current) = watch::channel(7);
         let (_window, network) = watch::channel(());
@@ -689,6 +714,7 @@ mod tests {
         let credentials = Credentials {
             url: "ws://127.0.0.1:1/login".into(),
             authorization: HeaderValue::from_static("test:test"),
+            turn_enabled: false,
         };
         let (login, current) = watch::channel(7);
         let (_network, network) = watch::channel(());

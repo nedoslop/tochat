@@ -3,9 +3,11 @@
 
 
 
-[ ] TURN: negotiate relay addresses for keyed chats, and select TURN after direct LAN and Internet paths. Check the fallback on macOS and Windows with direct UDP blocked.
+[ ] TURN: test on separate macOS and Windows devices with direct UDP blocked.
+[ ] TURN: issue short-lived credentials over authenticated WSS before production enablement.
 
 (Implemented)
+ [x] TURN: negotiate the encrypted relay for opt-in clients with a keyed chat and prefer ready direct paths.
  [x] P2P text: preserve the per-message delivery route and show queued relay status separately from confirmed direct delivery.
  [x] P2P text: prefer LAN, negotiate an Internet route for an open keyed chat, and fall back to WebSocket relay.
  [x] P2P LAN: discover the peer in the open keyed chat via authenticated UDP broadcast with retry backoff.

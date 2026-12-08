@@ -44,6 +44,16 @@ struct Args {
     /// IPv4 address and UDP port of a STUN service reachable by clients.
     #[arg(long, env = "CHAT_STUN_SERVER")]
     stun_server: Option<SocketAddrV4>,
+
+    /// TURN listener whose IPv4 address is also used for the relay allocations.
+    #[arg(long, env = "CHAT_TURN_SERVER")]
+    turn_server: Option<SocketAddrV4>,
+
+    #[arg(long, env = "CHAT_TURN_RELAY_MIN", default_value_t = 49300)]
+    turn_relay_min: u16,
+
+    #[arg(long, env = "CHAT_TURN_RELAY_MAX", default_value_t = 49331)]
+    turn_relay_max: u16,
 }
 
 #[tokio::main]
@@ -53,6 +63,22 @@ async fn main() {
         panic!("the STUN server must have a non-zero UDP port");
     }
 
+    let turn_endpoint = args.turn_server.map(|server| {
+        assert!(
+            server.port() != 0
+                && !server.ip().is_unspecified()
+                && !server.ip().is_multicast()
+                && !server.ip().is_broadcast()
+                && args.turn_relay_min != 0
+                && args.turn_relay_min <= args.turn_relay_max,
+            "invalid TURN address or relay port range",
+        );
+        protocol::TurnEndpoint {
+            server,
+            relay_min: args.turn_relay_min,
+            relay_max: args.turn_relay_max,
+        }
+    });
     let db = Database::open(&args.db).expect("failed to open database");
     let state = AppState {
         db,
@@ -60,6 +86,7 @@ async fn main() {
         user_status: Arc::new(DashMap::new()),
         pulls: Arc::new(DashMap::new()),
         stun_server: args.stun_server,
+        turn_endpoint,
     };
 
     let app = Router::new()

@@ -1,6 +1,6 @@
 use crate::protocol::{
     ClientMsg, HistoryResponseMsg, MessageKind, P2pSignal, PeerInfo, ServerMsg, P2P_VERSION,
-    P2P_VERSION_HEADER,
+    P2P_VERSION_HEADER, TURN_CAPABILITY_HEADER,
 };
 use crate::state::{AppState, OnlineSession};
 use crate::util::{hash_password, now_ms};
@@ -63,10 +63,23 @@ pub async fn ws_handler(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u16>().ok())
         .filter(|&version| version == P2P_VERSION);
+    let turn_ready = p2p_version.is_some()
+        && state.turn_endpoint.is_some()
+        && headers
+            .get(TURN_CAPABILITY_HEADER)
+            .is_some_and(|value| value == "1");
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| {
-            handle_socket(socket, state, user_id, username, last_seen, p2p_version)
+            handle_socket(
+                socket,
+                state,
+                user_id,
+                username,
+                last_seen,
+                p2p_version,
+                turn_ready,
+            )
         })
 }
 
@@ -95,6 +108,7 @@ async fn handle_socket(
     username: String,
     last_seen: i64,
     p2p_version: Option<u16>,
+    turn_ready: bool,
 ) {
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
@@ -112,6 +126,7 @@ async fn handle_socket(
         last_seen,
         p2p_version,
         stun_server: p2p_version.and(state.stun_server),
+        turn_endpoint: state.turn_endpoint.filter(|_| turn_ready),
     });
     let _was_empty = state.add_session(
         user_id,
@@ -120,6 +135,7 @@ async fn handle_socket(
             session_id,
             status: initial_status,
             p2p_version,
+            turn_ready,
         },
     );
 
@@ -261,7 +277,16 @@ async fn handle_socket(
                         Ok(c) => c,
                         Err(_) => continue,
                     };
-                    handle_client(cm, user_id, session_id, p2p_version, &state2, &tx2).await;
+                    handle_client(
+                        cm,
+                        user_id,
+                        session_id,
+                        p2p_version,
+                        turn_ready,
+                        &state2,
+                        &tx2,
+                    )
+                    .await;
                 }
                 Message::Ping(payload) => {
                     let _ = pong_tx.send(payload);
@@ -302,12 +327,15 @@ async fn handle_client(
     me_id: i64,
     session_id: u64,
     p2p_version: Option<u16>,
+    turn_ready: bool,
     state: &AppState,
     tx: &mpsc::UnboundedSender<ServerMsg>,
 ) {
     match cm {
         ClientMsg::P2pSignal { to, signal } => {
-            if let Some(version) = p2p_version {
+            if let Some(version) =
+                p2p_version.filter(|_| signal.turn_candidate.is_none() || turn_ready)
+            {
                 handle_p2p_signal(me_id, session_id, to, version, signal, state).await;
             }
         }
@@ -466,6 +494,11 @@ async fn handle_p2p_signal(
     if from == to
         || !signal.is_valid()
         || signal.stun_candidate.is_some() && state.stun_server.is_none()
+        || signal.turn_candidate.is_some_and(|candidate| {
+            !state
+                .turn_endpoint
+                .is_some_and(|endpoint| endpoint.permits(candidate))
+        })
     {
         return;
     }
@@ -477,6 +510,7 @@ async fn handle_p2p_signal(
         to,
         signal.reply_to,
         version,
+        signal.turn_candidate.is_some(),
         ServerMsg::P2pSignal {
             from,
             from_session,

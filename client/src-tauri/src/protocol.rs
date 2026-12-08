@@ -5,6 +5,23 @@ use serde::{Deserialize, Serialize};
 pub const P2P_VERSION_HEADER: &str = "x-tochat-p2p-version";
 pub const P2P_VERSION: u16 = 1;
 
+pub const TURN_CAPABILITY_HEADER: &str = "x-tochat-turn";
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct TurnEndpoint {
+    pub server: SocketAddrV4,
+    pub relay_min: u16,
+    pub relay_max: u16,
+}
+
+impl TurnEndpoint {
+    pub fn permits(self, candidate: SocketAddrV4) -> bool {
+        candidate.ip() == self.server.ip()
+            && candidate.port() != 0
+            && (self.relay_min..=self.relay_max).contains(&candidate.port())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct P2pSignal {
     pub attempt_id: String,
@@ -13,6 +30,8 @@ pub struct P2pSignal {
     pub secure: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stun_candidate: Option<SocketAddrV4>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_candidate: Option<SocketAddrV4>,
     /// Omitted for an offer. An answer targets the session that sent the offer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<u64>,
@@ -174,6 +193,8 @@ pub enum ServerMsg {
         last_seen: i64,
         p2p_version: Option<u16>,
         stun_server: Option<SocketAddrV4>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_endpoint: Option<TurnEndpoint>,
     },
     P2pSignal {
         from: i64,

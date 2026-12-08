@@ -73,9 +73,10 @@ and send new text in both directions.
 ## Route priority
 
 For new chat text up to 8 KiB, the client tries a ready LAN session, a ready
-direct Internet session, and then the ToChat WebSocket relay. Each attempt
-uses the same message ID. The chat history shows **Direct LAN** or
-**Direct Internet** after a direct receipt. Incoming messages retain the
+direct Internet session, a configured TURN session, and then the ToChat
+WebSocket relay. Each attempt
+uses the same message ID. The chat history shows **Direct LAN**,
+**Direct Internet**, or **TURN relay** when the peer confirms delivery. Incoming messages retain the
 route on which the client first received them. **Server · Queued** means
 the sender queued the message for relay. Read receipts are shown separately.
 The first recorded direct receipt can replace a queued relay label. The
@@ -260,8 +261,8 @@ scenarios above to verify physical network changes and the desktop app.
 The standalone test opens two TURN allocations, checks that invalid credentials
 are rejected, and sends encrypted text and delivery receipts through coturn.
 It exchanges the allocated addresses within the test process and records
-**TURN relay** as the delivery route. Desktop chat negotiates its existing UDP
-and WebSocket routes during this stage.
+**TURN relay** as the delivery route. Use the desktop setup below to check
+route selection with a separate ToChat server.
 
 ### Configure a separate coturn test listener
 
@@ -349,6 +350,49 @@ Both clients should log `text=ready route=turn` and
 `message=delivered transport=udp`. Inspect the listener with
 `journalctl -u tochat-turn-test` on the VPS. Stop it early with
 `systemctl stop tochat-turn-test` when the test window is over.
+
+### Enable TURN in a test chat
+
+Run a ToChat server with a separate database. Use the same public IPv4
+and relay range as the test coturn listener. This command binds only on
+loopback and advertises TURN. Add the normal `--stun-server` option to
+include Internet P2P in the test.
+
+```sh
+cargo run --locked --manifest-path server/Cargo.toml -- \
+  --host 127.0.0.1 --port 36038 --db tochat-turn-test.db \
+  --turn-server 203.0.113.10:3479 --turn-relay-min 49300 --turn-relay-max 49331
+```
+
+If ToChat runs on a VPS, open the SSH tunnel on each test device and use
+`http://127.0.0.1:18089` as **Server URL**. TURN uses the public UDP endpoint.
+
+```sh
+ssh -N -L 18089:127.0.0.1:36038 root@203.0.113.10
+```
+
+Start the updated client from the `client` directory with the path to its
+one-hour credentials file from the previous section. The file stays local
+to the client. The signaling server advertises the endpoint and relay range.
+
+```sh
+TOCHAT_TURN_CREDENTIALS="$turn_creds" cargo tauri dev
+```
+
+On Windows PowerShell, set the path before launching the client:
+
+```powershell
+$env:TOCHAT_TURN_CREDENTIALS = (Resolve-Path .\turn-creds.txt).Path
+cargo tauri dev
+```
+
+Use test accounts and establish a chat while both clients are connected.
+Set the same **Pre-shared key** for that chat and open it on both devices.
+Test from different LANs with the TURN listener reachable and no usable
+direct UDP path. Once **TURN relay** appears in the chat header, exchange
+messages in both directions. Stop the test ToChat and send two new messages
+while coturn remains active. Check for **TURN relay · server disconnected**,
+delivery confirmations, and a single history entry for each message.
 
 ## Release preparation
 

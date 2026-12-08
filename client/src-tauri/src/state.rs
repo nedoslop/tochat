@@ -11,8 +11,8 @@ use tokio::task::JoinHandle;
 use crate::audio::AudioManager;
 use crate::crypto::{build_cipher, Cipher, EncryptionConfig, EncryptionMethod};
 use crate::db::Database;
-use crate::p2p::{DirectSessions, LanProbe, PeerSignal};
-use crate::protocol::{ClientMsg, UserStatus};
+use crate::p2p::{DirectRoute, DirectSessions, LanProbe, PeerSignal, TurnCredentials};
+use crate::protocol::{ClientMsg, TurnEndpoint, UserStatus};
 
 /// Per-peer encryption: config + cached cipher.
 ///
@@ -75,7 +75,8 @@ pub struct WsSession {
     pub p2p_ready: bool,
     pub local_ipv4: Option<Ipv4Addr>,
     pub stun_server: Option<SocketAddrV4>,
-    pub lan_probe: Option<LanProbe>,
+    pub turn_endpoint: Option<TurnEndpoint>,
+    pub p2p_probes: HashMap<DirectRoute, LanProbe>,
     pub profile_lookups: LookupWaiters,
     pub pending_requested: bool,
     pub reader: JoinHandle<()>,
@@ -83,14 +84,8 @@ pub struct WsSession {
 }
 
 impl WsSession {
-    pub fn cancel_lan_probe(&mut self, matches_peer: impl FnOnce(i64) -> bool) {
-        if self
-            .lan_probe
-            .as_ref()
-            .is_some_and(|probe| matches_peer(probe.peer))
-        {
-            self.lan_probe = None;
-        }
+    pub fn cancel_p2p_probes(&mut self, matches_peer: impl Fn(i64) -> bool) {
+        self.p2p_probes.retain(|_, probe| !matches_peer(probe.peer));
     }
 }
 
@@ -99,7 +94,7 @@ pub struct LanDiscovery {
     pub session_id: u64,
     pub revision: u64,
     pub task: Option<(i64, JoinHandle<()>)>,
-    pub internet_offers: Option<mpsc::Sender<PeerSignal>>,
+    pub wan_offers: HashMap<DirectRoute, mpsc::Sender<PeerSignal>>,
     pub blocked: HashSet<i64>,
 }
 
@@ -114,7 +109,7 @@ impl LanDiscovery {
         if self.task.as_ref().is_some_and(|(peer, _)| matches(*peer)) {
             if let Some((_, task)) = self.task.take() {
                 task.abort();
-                self.internet_offers = None;
+                self.wan_offers.clear();
             }
         }
     }
@@ -140,6 +135,7 @@ pub struct AppState {
     pub ws: Mutex<Option<WsSession>>,
     pub lan_discovery: Mutex<LanDiscovery>,
     pub direct_sessions: DirectSessions,
+    pub turn_credentials: Option<TurnCredentials>,
     /// Per-peer encryption state (in memory; persisted in the local DB).
     pub encryption: RwLock<EncryptionMap>,
     pub my_status: RwLock<UserStatus>,
@@ -163,6 +159,7 @@ impl AppState {
             me: RwLock::new(None),
             ws: Mutex::new(None),
             lan_discovery: Mutex::default(),
+            turn_credentials: TurnCredentials::from_environment(),
             direct_sessions: DirectSessions::new(move || {
                 let _ = direct_app.emit("direct-peers-changed", ());
             }),
@@ -179,7 +176,7 @@ impl AppState {
     pub async fn close_peer_p2p(&self, peer: i64) {
         let mut ws = self.ws.lock().await;
         if let Some(session) = ws.as_mut() {
-            session.cancel_lan_probe(|id| id == peer);
+            session.cancel_p2p_probes(|id| id == peer);
         }
         self.close_direct_sessions(|id| id == peer).await;
     }

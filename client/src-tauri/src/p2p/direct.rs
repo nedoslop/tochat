@@ -58,7 +58,6 @@ fn set_ready(ready: &AtomicBool, value: bool, notify: &AvailabilityChanged) {
 
 pub(super) enum DatagramSocket {
     Udp(UdpSocket),
-    #[cfg(test)]
     Turn(super::turn::TurnSocket),
 }
 
@@ -69,26 +68,26 @@ impl From<UdpSocket> for DatagramSocket {
 }
 
 impl DatagramSocket {
-    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+    pub(super) fn local_addr(&self) -> std::io::Result<SocketAddr> {
         match self {
             Self::Udp(socket) => socket.local_addr(),
-            #[cfg(test)]
             Self::Turn(socket) => Ok(socket.address()),
         }
     }
 
-    async fn send_to(&self, data: &[u8], peer: SocketAddr) -> std::io::Result<usize> {
+    pub(super) async fn send_to(&self, data: &[u8], peer: SocketAddr) -> std::io::Result<usize> {
         match self {
             Self::Udp(socket) => socket.send_to(data, peer).await,
-            #[cfg(test)]
             Self::Turn(socket) => socket.send_to(data, peer).await,
         }
     }
 
-    async fn recv_from(&self, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+    pub(super) async fn recv_from(
+        &self,
+        buffer: &mut [u8],
+    ) -> std::io::Result<(usize, SocketAddr)> {
         match self {
             Self::Udp(socket) => socket.recv_from(buffer).await,
-            #[cfg(test)]
             Self::Turn(socket) => socket.recv_from(buffer).await,
         }
     }
@@ -108,23 +107,17 @@ pub struct DirectTransport {
 pub enum DirectRoute {
     Lan,
     Internet,
-    #[cfg(test)]
     Turn,
 }
 
-const ROUTE_PREFERENCE: &[DirectRoute] = &[
-    DirectRoute::Lan,
-    DirectRoute::Internet,
-    #[cfg(test)]
-    DirectRoute::Turn,
-];
+const ROUTE_PREFERENCE: &[DirectRoute] =
+    &[DirectRoute::Lan, DirectRoute::Internet, DirectRoute::Turn];
 
 impl DirectRoute {
     fn as_str(self) -> &'static str {
         match self {
             Self::Lan => "lan",
             Self::Internet => "internet",
-            #[cfg(test)]
             Self::Turn => "turn",
         }
     }
@@ -411,6 +404,19 @@ impl DirectSessions {
 
     pub async fn has_session(&self, peer: i64, route: DirectRoute) -> bool {
         self.sessions.lock().await.contains_key(&(peer, route))
+    }
+
+    pub async fn has_route_at_least(&self, peer: i64, route: DirectRoute) -> bool {
+        let sessions = self.sessions.lock().await;
+        for &candidate in ROUTE_PREFERENCE {
+            if sessions.contains_key(&(peer, candidate)) {
+                return true;
+            }
+            if candidate == route {
+                break;
+            }
+        }
+        false
     }
 
     pub async fn start<F>(
@@ -793,7 +799,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_internet_session_upgrades_to_lan_without_interrupting_delivery() {
+    async fn chat_prefers_lan_then_internet_then_turn() {
         let alice = DirectSessions::default();
         let bob = DirectSessions::default();
         let (received, mut incoming) = mpsc::unbounded_channel();
@@ -842,7 +848,12 @@ mod tests {
             }
         };
 
-        time::timeout(Duration::from_secs(12), async {
+        time::timeout(Duration::from_secs(22), async {
+            let (left, right) = transport_pair(DirectRoute::Turn).await;
+            start_routes(left, right, DirectRoute::Turn).await;
+            let id = send(DirectRoute::Turn).await;
+            assert_eq!(incoming.recv().await, Some((DirectRoute::Turn, id)));
+
             let (left, right) = transport_pair(DirectRoute::Internet).await;
             start_routes(left, right, DirectRoute::Internet).await;
             let id = send(DirectRoute::Internet).await;
@@ -870,6 +881,14 @@ mod tests {
             alice.sessions.lock().await.remove(&(20, DirectRoute::Lan));
             let id = send(DirectRoute::Internet).await;
             assert_eq!(incoming.recv().await, Some((DirectRoute::Internet, id)));
+
+            alice
+                .sessions
+                .lock()
+                .await
+                .remove(&(20, DirectRoute::Internet));
+            let id = send(DirectRoute::Turn).await;
+            assert_eq!(incoming.recv().await, Some((DirectRoute::Turn, id)));
 
             alice.close_matching(|peer| peer == 20).await;
             assert!(alice.message_senders(20).await.is_empty());

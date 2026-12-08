@@ -6,6 +6,23 @@ use serde_json::value::RawValue;
 pub const P2P_VERSION_HEADER: &str = "x-tochat-p2p-version";
 pub const P2P_VERSION: u16 = 1;
 
+pub const TURN_CAPABILITY_HEADER: &str = "x-tochat-turn";
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct TurnEndpoint {
+    pub server: SocketAddrV4,
+    pub relay_min: u16,
+    pub relay_max: u16,
+}
+
+impl TurnEndpoint {
+    pub fn permits(self, candidate: SocketAddrV4) -> bool {
+        candidate.ip() == self.server.ip()
+            && candidate.port() != 0
+            && (self.relay_min..=self.relay_max).contains(&candidate.port())
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct P2pSignal {
     pub attempt_id: String,
@@ -14,6 +31,8 @@ pub struct P2pSignal {
     pub secure: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stun_candidate: Option<SocketAddrV4>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub turn_candidate: Option<SocketAddrV4>,
     /// Omitted for an offer. An answer targets the session that sent the offer.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<u64>,
@@ -24,13 +43,14 @@ impl P2pSignal {
         self.attempt_id.len() == 32
             && self.attempt_id.bytes().all(|byte| byte.is_ascii_hexdigit())
             && self.reply_to != Some(0)
-            && match self.stun_candidate {
-                Some(address) => {
+            && match (self.stun_candidate, self.turn_candidate) {
+                (Some(_), Some(_)) => false,
+                (Some(address), None) | (None, Some(address)) => {
                     self.secure == Some(true)
                         && self.candidates.is_empty()
                         && usable_candidate(address.into())
                 }
-                None => {
+                (None, None) => {
                     (1..=8).contains(&self.candidates.len())
                         && self
                             .candidates
@@ -52,6 +72,35 @@ fn usable_candidate(address: SocketAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turn_candidates_must_be_secure_exclusive_and_inside_the_relay_range() {
+        let endpoint = TurnEndpoint {
+            server: "93.184.216.34:3479".parse().unwrap(),
+            relay_min: 49300,
+            relay_max: 49331,
+        };
+        let address = "93.184.216.34:49300".parse().unwrap();
+        let mut signal = P2pSignal {
+            attempt_id: "0123456789abcdef0123456789abcdef".into(),
+            candidates: Vec::new(),
+            secure: Some(true),
+            stun_candidate: None,
+            turn_candidate: Some(address),
+            reply_to: None,
+        };
+        assert!(signal.is_valid() && endpoint.permits(address));
+        assert!(!endpoint.permits("93.184.216.34:3479".parse().unwrap()));
+        assert!(!endpoint.permits("93.184.216.35:49300".parse().unwrap()));
+        signal.secure = Some(false);
+        assert!(!signal.is_valid());
+        signal.secure = Some(true);
+        signal.stun_candidate = Some(address);
+        assert!(!signal.is_valid());
+        signal.stun_candidate = None;
+        signal.candidates.push("192.168.1.1:5000".parse().unwrap());
+        assert!(!signal.is_valid());
+    }
 
     #[test]
     fn a_stun_candidate_requires_a_secure_signal() {
@@ -212,6 +261,8 @@ pub enum ServerMsg {
         p2p_version: Option<u16>,
         #[serde(skip_serializing_if = "Option::is_none")]
         stun_server: Option<SocketAddrV4>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_endpoint: Option<TurnEndpoint>,
     },
     P2pSignal {
         from: i64,
