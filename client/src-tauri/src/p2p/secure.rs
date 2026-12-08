@@ -70,8 +70,16 @@ pub struct SecureLanProbe {
 
 impl SecureLanProbe {
     pub fn new(psk: &[u8; 32], local_id: i64, peer_id: i64) -> Self {
+        Self::with_probe_domain(b"tochat encrypted LAN probe v1", psk, local_id, peer_id)
+    }
+
+    pub(super) fn discovery(psk: &[u8; 32], local_id: i64, peer_id: i64) -> Self {
+        Self::with_probe_domain(b"tochat LAN discovery v1", psk, local_id, peer_id)
+    }
+
+    fn with_probe_domain(domain: &[u8], psk: &[u8; 32], local_id: i64, peer_id: i64) -> Self {
         Self {
-            probe: PacketCipher::new(b"tochat encrypted LAN probe v1", psk, local_id, peer_id),
+            probe: PacketCipher::new(domain, psk, local_id, peer_id),
             text: PacketCipher::new(b"tochat direct text v2", psk, local_id, peer_id),
         }
     }

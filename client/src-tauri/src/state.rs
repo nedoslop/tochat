@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
@@ -90,6 +90,24 @@ impl WsSession {
     }
 }
 
+#[derive(Default)]
+pub struct LanDiscovery {
+    pub session_id: u64,
+    pub revision: u64,
+    pub task: Option<(i64, JoinHandle<()>)>,
+    pub blocked: HashSet<i64>,
+}
+
+impl LanDiscovery {
+    pub fn cancel(&mut self, matches: impl Fn(i64) -> bool) {
+        if self.task.as_ref().is_some_and(|(peer, _)| matches(*peer)) {
+            if let Some((_, task)) = self.task.take() {
+                task.abort();
+            }
+        }
+    }
+}
+
 /// The currently logged-in user (id + username).
 #[derive(Clone)]
 pub struct Me {
@@ -108,6 +126,7 @@ pub struct AppState {
     pub db: RwLock<Option<Arc<Database>>>,
     pub me: RwLock<Option<Me>>,
     pub ws: Mutex<Option<WsSession>>,
+    pub lan_discovery: Mutex<LanDiscovery>,
     pub direct_sessions: DirectSessions,
     /// Per-peer encryption state (in memory; persisted in the local DB).
     pub encryption: RwLock<EncryptionMap>,
@@ -132,6 +151,7 @@ impl AppState {
             db: RwLock::new(None),
             me: RwLock::new(None),
             ws: Mutex::new(None),
+            lan_discovery: Mutex::default(),
             direct_sessions: DirectSessions::new(move || {
                 let _ = direct_app.emit("direct-peers-changed", ());
             }),
@@ -150,7 +170,13 @@ impl AppState {
         if let Some(session) = ws.as_mut() {
             session.cancel_lan_probe(|id| id == peer);
         }
-        self.direct_sessions.close_matching(|id| id == peer).await;
+        self.close_direct_sessions(|id| id == peer).await;
+    }
+
+    pub async fn close_direct_sessions(&self, matches: impl Fn(i64) -> bool) {
+        let mut discovery = self.lan_discovery.lock().await;
+        discovery.cancel(&matches);
+        self.direct_sessions.close_matching(matches).await;
     }
 
     pub async fn active_db(&self) -> Result<Arc<Database>, String> {

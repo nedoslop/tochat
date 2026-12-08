@@ -131,6 +131,7 @@ pub async fn disconnect(state: &AppState) -> Result<(), String> {
 
 async fn clear_account(state: &AppState) {
     shutdown_current_session(state).await;
+    state.lan_discovery.lock().await.blocked.clear();
     *state.db.write().await = None;
     *state.me.write().await = None;
     *state.server_url.write().await = None;
@@ -142,7 +143,7 @@ async fn shutdown_current_session(state: &AppState) {
     let old = {
         let mut ws = state.ws.lock().await;
         let old = ws.take();
-        state.direct_sessions.close_matching(|_| true).await;
+        state.close_direct_sessions(|_| true).await;
         old
     };
     let Some(mut session) = old else { return };
@@ -404,7 +405,7 @@ async fn reconnect(state: &Arc<AppState>, login: Arc<Login>, network: watch::Rec
         // A different account on a restarted server must never inherit the
         // previous account's database or direct sessions.
         _ => {
-            state.direct_sessions.close_matching(|_| true).await;
+            state.close_direct_sessions(|_| true).await;
             let _ = state.app.emit(
                 "session-closed",
                 json!({

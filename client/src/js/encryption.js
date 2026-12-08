@@ -4,6 +4,7 @@
 // and Alice↔Carol can each have their own key. There is no global
 // encryption setting — everything here operates on `state.currentPeer`.
 
+import { refreshLanDiscovery } from "./lan.js";
 import { invoke } from "./api.js";
 import { state, NOTES_PEER, displayName } from "./state.js";
 
@@ -103,6 +104,7 @@ export async function applyEncryption() {
 
   try {
     await invoke("set_encryption", { peer, method, secret });
+    if (state.currentPeer === peer) refreshLanDiscovery();
     await refreshEncryptionStatus(peer);
     hint.className = "hint success";
     hint.textContent = "Applied.";

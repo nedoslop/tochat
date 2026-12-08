@@ -53,6 +53,23 @@ Set **Server URL** on both clients to the server's LAN address, for example
 | **Check encrypted LAN connection** | Set the same **Pre-shared key** in the chat's encryption settings on both devices. | `Encrypted LAN connection confirmed.` |
 | **Check encrypted LAN connection** | Set different **Pre-shared keys** on the two devices. | `No authenticated LAN reply.` after the timeout. |
 
+## Automatic direct connections on the LAN
+
+Sign in on two updated clients on the same local network. Set the same
+**Pre-shared key** for the chat and open it on both devices. Wait for
+**Direct LAN** in the chat header and send text in both directions. Each
+sender should see **Delivered directly.**
+
+Discovery uses UDP port 39091 on active private IPv4 networks. Keep the two
+clients on a network that permits peer traffic and allow inbound UDP 39091
+on the private network if the client firewall blocks discovery. Discovery
+backs off while the peer is away and stops broadcasting after connection.
+
+For an offline check, prepare the chat key and restart the two clients.
+Sign in, leave both clients in Notes, and stop the test server. Open the
+keyed chat on both devices, wait for **Direct LAN · server disconnected**,
+and send new text in both directions.
+
 ## Different networks with STUN
 
 Run a STUN service reachable from both devices over UDP, for example

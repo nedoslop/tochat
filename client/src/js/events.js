@@ -1,3 +1,4 @@
+import { refreshLanDiscovery } from "./lan.js";
 import { invoke, listen } from "./api.js";
 import { state, NOTES_PEER, INITIAL_LIMIT, persistMyStatus } from "./state.js";
 import { toast, avatarColor, initial } from "./utils.js";
@@ -86,16 +87,18 @@ async function windowIsFocused() {
 
 let directPeerRefresh = 0;
 
-async function refreshOfflineDirectPeers() {
+async function refreshDirectPeers() {
   const sessionId = state.sessionId;
-  if (state.serverConnected || sessionId === null) return;
+  if (sessionId === null) return;
   const request = ++directPeerRefresh;
   try {
     const peers = await invoke("direct_chat_peers");
-    if (state.serverConnected || state.sessionId !== sessionId || request !== directPeerRefresh) {
+    if (state.sessionId !== sessionId || request !== directPeerRefresh) {
       return;
     }
+    const previousRoute = state.directPeers.get(state.currentPeer);
     state.directPeers = new Map(peers);
+    if (previousRoute !== state.directPeers.get(state.currentPeer)) refreshLanDiscovery();
     renderSidebar();
     updateChatHeader();
   } catch (_) {}
@@ -216,6 +219,7 @@ export async function setupEvents() {
   });
 
   await listen("blocked", (e) => {
+    const wasBlocked = state.blocked.has(state.currentPeer);
     state.blocked.clear();
     for (const info of e.payload) {
       state.blocked.add(info.id);
@@ -229,6 +233,7 @@ export async function setupEvents() {
     }
     renderSidebar();
     renderBlockedList();
+    if (state.blocked.has(state.currentPeer) !== wasBlocked) refreshLanDiscovery();
   });
 
   await listen("profile", (e) => {
@@ -307,6 +312,7 @@ export async function setupEvents() {
     if (state.currentPeer === peer) {
       void stopAllAudio();
       state.currentPeer = null;
+      refreshLanDiscovery();
       renderMessages();
       updateChatHeader();
     }
@@ -548,20 +554,21 @@ export async function setupEvents() {
     renderSidebar();
     updateChatHeader();
     toast("Server disconnected. Reconnecting…");
-    void refreshOfflineDirectPeers();
+    void refreshDirectPeers();
   });
 
   await listen("server-reconnected", ({ payload }) => {
     if (state.sessionId !== payload.session_id || payload.connection_id <= state.connectionId) return;
     state.connectionId = payload.connection_id;
     state.serverConnected = true;
-    state.directPeers.clear();
+    refreshLanDiscovery();
+    void refreshDirectPeers();
     renderSidebar();
     updateChatHeader();
     toast("Server reconnected.");
   });
 
-  await listen("direct-peers-changed", () => void refreshOfflineDirectPeers());
+  await listen("direct-peers-changed", () => void refreshDirectPeers());
 
   await listen("direct-delivery-confirmed", ({ payload }) => {
     if (state.sessionId !== payload.session_id) return;
@@ -572,7 +579,10 @@ export async function setupEvents() {
     }
   });
 
-  window.addEventListener("online", requestReconnect);
+  window.addEventListener("online", () => {
+    void requestReconnect();
+    refreshLanDiscovery();
+  });
 
   window.setInterval(() => {
     if (state.serverConnected) void invoke("list_pending").catch(() => {});

@@ -24,7 +24,7 @@ async fn close_p2p(state: &AppState, session_id: u64, matches_peer: impl Fn(i64)
         return false;
     };
     session.cancel_lan_probe(&matches_peer);
-    state.direct_sessions.close_matching(matches_peer).await;
+    state.close_direct_sessions(matches_peer).await;
     true
 }
 
@@ -172,13 +172,18 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64
             let _ = state.app.emit("chat-left", json!({ "peer": peer }));
         }
         ServerMsg::Blocked { users } => {
-            if !close_p2p(state, session_id, |id| {
-                users.iter().any(|user| user.id == id)
-            })
-            .await
-            {
+            let mut ws = state.ws.lock().await;
+            let Some(session) = ws.as_mut().filter(|session| session.id == session_id) else {
                 return;
-            }
+            };
+            let mut discovery = state.lan_discovery.lock().await;
+            discovery.blocked = users.iter().map(|user| user.id).collect();
+            let blocked = |peer| users.iter().any(|user| user.id == peer);
+            session.cancel_lan_probe(blocked);
+            discovery.cancel(blocked);
+            state.direct_sessions.close_matching(blocked).await;
+            drop(discovery);
+            drop(ws);
             let _ = state.app.emit("blocked", json!(users));
         }
         ServerMsg::Profile {

@@ -108,7 +108,7 @@ export function renderSidebar() {
       const d = document.createElement("div");
       const isNotes = p === NOTES_PEER;
       const isOnline =
-        isNotes || (state.serverConnected ? state.online.has(p) : state.directPeers.has(p));
+        isNotes || (state.directPeers.has(p) || (state.serverConnected && state.online.has(p)));
       const status = isOnline && state.serverConnected ? state.peerStatus[p] : null;
       d.className =
         "peer" +
@@ -212,12 +212,15 @@ export function updateChatHeader() {
     } else if (state.blocked.has(state.currentPeer)) {
       statusEl.textContent = "blocked";
       statusEl.classList.remove("online", "away", "busy");
-    } else if (!state.serverConnected) {
+    } else if (state.directPeers.has(state.currentPeer)) {
       const route = state.directPeers.get(state.currentPeer);
       const label = route === "internet" ? "Direct Internet" : "Direct LAN";
-      statusEl.textContent = route ? `${label} · server disconnected` : "Server disconnected";
+      statusEl.textContent = state.serverConnected ? label : `${label} · server disconnected`;
       statusEl.classList.remove("away", "busy");
-      statusEl.classList.toggle("online", Boolean(route));
+      statusEl.classList.add("online");
+    } else if (!state.serverConnected) {
+      statusEl.textContent = "Server disconnected";
+      statusEl.classList.remove("online", "away", "busy");
     } else {
       const st = state.peerStatus[state.currentPeer];
       if (state.online.has(state.currentPeer)) {

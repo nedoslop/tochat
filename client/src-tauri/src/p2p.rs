@@ -1,4 +1,5 @@
 mod direct;
+pub mod discovery;
 mod secure;
 mod stun;
 mod text;

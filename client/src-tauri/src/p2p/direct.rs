@@ -357,6 +357,10 @@ impl DirectSessions {
         }
     }
 
+    pub async fn has_session(&self, peer: i64) -> bool {
+        self.sessions.lock().await.contains_key(&peer)
+    }
+
     pub async fn start<F>(
         &self,
         peer: i64,
@@ -365,7 +369,33 @@ impl DirectSessions {
     ) where
         F: Future<Output = bool> + Send,
     {
+        self.install(peer, transport, on_frame, true).await;
+    }
+
+    pub async fn start_if_absent<F>(
+        &self,
+        peer: i64,
+        transport: DirectTransport,
+        on_frame: impl Fn(TextFrame) -> F + Send + 'static,
+    ) where
+        F: Future<Output = bool> + Send,
+    {
+        self.install(peer, transport, on_frame, false).await;
+    }
+
+    async fn install<F>(
+        &self,
+        peer: i64,
+        transport: DirectTransport,
+        on_frame: impl Fn(TextFrame) -> F + Send + 'static,
+        replace: bool,
+    ) where
+        F: Future<Output = bool> + Send,
+    {
         let mut sessions = self.sessions.lock().await;
+        if !replace && sessions.contains_key(&peer) {
+            return;
+        }
         let registry = Arc::downgrade(&self.sessions);
         let (outgoing, receiver) = mpsc::channel(4);
         let ready = Arc::new(AtomicBool::new(false));

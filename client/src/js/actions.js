@@ -1,3 +1,4 @@
+import { refreshLanDiscovery } from "./lan.js";
 import { invoke } from "./api.js";
 import {
   state,
@@ -98,6 +99,7 @@ export async function deleteAccount() {
 export async function openNotes() {
   void stopAllAudio();
   state.currentPeer = NOTES_PEER;
+  refreshLanDiscovery();
   state.peers.add(NOTES_PEER);
   state.unread[NOTES_PEER] = 0;
   showChatView();
@@ -127,6 +129,7 @@ export async function openPeer(peerId) {
   void stopAllAudio();
   state.pending.delete(peerId);
   state.currentPeer = peerId;
+  refreshLanDiscovery();
   state.peers.add(peerId);
   state.unread[peerId] = 0;
   showChatView();
@@ -237,6 +240,7 @@ export async function unblockUser(userId) {
   try {
     await invoke("unblock_user", { userId });
     state.blocked.delete(userId);
+    if (state.currentPeer === userId) refreshLanDiscovery();
     renderSidebar();
     renderBlockedList();
     toast("User unblocked.");
@@ -526,6 +530,7 @@ export async function blockUser() {
   try {
     await invoke("block_user", { userId: peer });
     state.blocked.add(peer);
+    if (state.currentPeer === peer) refreshLanDiscovery();
     renderSidebar();
     renderMessages();
     renderBlockedList();
@@ -679,6 +684,7 @@ export async function autoPull(peer, { force = false } = {}) {
 export function closeCurrentChat() {
   void stopAllAudio();
   state.currentPeer = null;
+  refreshLanDiscovery();
   renderSidebar();
   updateChatHeader();
   renderMessages();

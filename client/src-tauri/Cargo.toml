@@ -31,6 +31,7 @@ sha2 = "0.10"
 rodio = "0.23"
 mimalloc = "0.1"
 kcp = { version = "0.6.0", default-features = false }
+if-addrs = "0.16.0"
 
 [profile.release]
 lto = true

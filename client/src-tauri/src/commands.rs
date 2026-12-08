@@ -239,60 +239,160 @@ pub async fn check_lan_connection(
     session.lan_probe = None;
     if let Some(transport) = transport {
         let db = state.active_db().await?;
-        let app_state = Arc::downgrade(state.inner());
         let login_id = *state.login_id.borrow();
         state
             .direct_sessions
-            .start(peer, transport, move |frame| {
-                let db = db.clone();
-                let app_state = app_state.clone();
-                async move {
-                    let Some(state) = app_state.upgrade() else {
-                        return false;
-                    };
-                    match frame {
-                        TextFrame::Message(message) => {
-                            let local =
-                                LocalMsg::new_text(message.id, message.ts, "in", message.text);
-                            match db.store_direct_text(peer, &local).await {
-                                Ok(inserted) => {
-                                    if inserted {
-                                        ws::publish_incoming(&state, peer, &local).await;
-                                    }
-                                    true
-                                }
-                                Err(_) => {
-                                    eprintln!("[p2p direct] peer={peer} text=storage_error");
-                                    false
-                                }
-                            }
-                        }
-                        TextFrame::Receipt { id } => {
-                            if matches!(db.clear_direct_pending(peer, &id).await, Ok(true)) {
-                                let _ = state.app.emit(
-                                    "direct-delivery-confirmed",
-                                    json!({
-                                        "session_id": login_id,
-                                        "peer": peer,
-                                        "id": id,
-                                    }),
-                                );
-                            }
-                            true
-                        }
-                        TextFrame::Test { text } if cfg!(debug_assertions) => {
-                            let _ = state
-                                .app
-                                .emit("direct-test-text", json!({ "peer": peer, "text": text }));
-                            true
-                        }
-                        _ => false,
-                    }
-                }
-            })
+            .start(
+                peer,
+                transport,
+                direct_frame_handler(state.inner(), db, login_id, peer),
+            )
             .await;
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn set_auto_lan_peer(
+    session_id: u64,
+    revision: u64,
+    peer: Option<i64>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let _lifecycle = state.login_lifecycle.lock().await;
+    if session_id == 0 || *state.login_id.borrow() != session_id {
+        return Ok(());
+    }
+
+    // Encryption updates cancel discovery while holding the same locks in this order.
+    let encryption = state.encryption.read().await;
+    let mut discovery = state.lan_discovery.lock().await;
+    if discovery.session_id == session_id && revision <= discovery.revision {
+        return Ok(());
+    }
+    discovery.session_id = session_id;
+    discovery.revision = revision;
+    discovery.cancel(|_| true);
+
+    let local_id = state
+        .me
+        .read()
+        .await
+        .as_ref()
+        .map(|user| user.id)
+        .unwrap_or_default();
+    let Some(peer) = peer.filter(|peer| *peer > 0 && *peer != local_id && local_id > 0) else {
+        return Ok(());
+    };
+    if discovery.blocked.contains(&peer) {
+        return Ok(());
+    }
+    let config = encryption.get_config(peer);
+    let Some(key) = config
+        .secret
+        .as_deref()
+        .filter(|_| config.method == EncryptionMethod::PreSharedKey)
+        .and_then(decode_psk)
+    else {
+        return Ok(());
+    };
+
+    let db = state.active_db().await?;
+    let weak = Arc::downgrade(state.inner());
+    let task = tokio::spawn(async move {
+        let mut delay = Duration::from_secs(1);
+        let max_delay = Duration::from_secs(30);
+        loop {
+            let Some(state) = weak.upgrade() else { return };
+            let connected = state.direct_sessions.has_session(peer).await;
+            drop(state);
+            if connected {
+                delay = Duration::from_secs(1);
+                tokio::time::sleep(Duration::from_secs(3)).await;
+                continue;
+            }
+
+            if let Some(transport) = crate::p2p::discovery::discover(&key, local_id, peer).await {
+                let Some(state) = weak.upgrade() else { return };
+                let current = state.lan_discovery.lock().await;
+                if !current
+                    .task
+                    .as_ref()
+                    .is_some_and(|(_, task)| task.id() == tokio::task::id())
+                {
+                    return;
+                }
+                state
+                    .direct_sessions
+                    .start_if_absent(
+                        peer,
+                        transport,
+                        direct_frame_handler(&state, db.clone(), session_id, peer),
+                    )
+                    .await;
+                continue;
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(max_delay);
+        }
+    });
+    discovery.task = Some((peer, task));
+    Ok(())
+}
+
+fn direct_frame_handler(
+    state: &Arc<AppState>,
+    db: Arc<Database>,
+    login_id: u64,
+    peer: i64,
+) -> impl Fn(TextFrame) -> futures_util::future::BoxFuture<'static, bool> + Send + use<> {
+    let app_state = Arc::downgrade(state);
+    move |frame| {
+        let db = db.clone();
+        let app_state = app_state.clone();
+        Box::pin(async move {
+            let Some(state) = app_state.upgrade() else {
+                return false;
+            };
+            match frame {
+                TextFrame::Message(message) => {
+                    let local = LocalMsg::new_text(message.id, message.ts, "in", message.text);
+                    match db.store_direct_text(peer, &local).await {
+                        Ok(inserted) => {
+                            if inserted {
+                                ws::publish_incoming(&state, peer, &local).await;
+                            }
+                            true
+                        }
+                        Err(_) => {
+                            eprintln!("[p2p direct] peer={peer} text=storage_error");
+                            false
+                        }
+                    }
+                }
+                TextFrame::Receipt { id } => {
+                    if matches!(db.clear_direct_pending(peer, &id).await, Ok(true)) {
+                        let _ = state.app.emit(
+                            "direct-delivery-confirmed",
+                            json!({
+                                "session_id": login_id,
+                                "peer": peer,
+                                "id": id,
+                            }),
+                        );
+                    }
+                    true
+                }
+                TextFrame::Test { text } if cfg!(debug_assertions) => {
+                    let _ = state
+                        .app
+                        .emit("direct-test-text", json!({ "peer": peer, "text": text }));
+                    true
+                }
+                _ => false,
+            }
+        })
+    }
 }
 
 #[tauri::command]
