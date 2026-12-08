@@ -189,8 +189,14 @@ confirm it after storage. Otherwise the same ID is queued for WebSocket
 relay and remains unconfirmed. Updated receivers keep a single history row
 and preserve later edits when receiving a duplicate.
 
-To check a lost network, disconnect one client, wait for its direct link to
-expire, and restore the network. The server connection should recover.
+To test a network change, leave a draft in the open chat, disconnect Wi-Fi,
+and reconnect through a mobile hotspot. The client should show **Server
+reconnected.** and keep the draft. Send a message to verify the new connection.
+The settings menu also has a **Reconnect** action for the current account.
+
+While signed in, the client requests pending chats every 15 seconds. Leave
+the recipient in an open chat and send a first message from a new contact.
+Check that the **Pending** count updates without opening the list.
 To check blocking, block the peer while connected to the server. The local
 direct session closes and WebSocket traffic is subject to the server's block
 rules. Unblocking allows a fresh direct connection check.

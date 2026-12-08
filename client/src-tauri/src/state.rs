@@ -114,6 +114,7 @@ pub struct AppState {
     pub my_status: RwLock<UserStatus>,
     pub ws_counter: AtomicU64,
     pub login_id: watch::Sender<u64>,
+    pub reconnect_request: watch::Sender<()>,
     pub login_lifecycle: Mutex<()>,
     /// In-flight `resolve_user` lookups keyed by username.
     pub pending_lookups: Mutex<HashMap<String, oneshot::Sender<Option<i64>>>>,
@@ -138,6 +139,7 @@ impl AppState {
             my_status: RwLock::new(UserStatus::Online),
             ws_counter: AtomicU64::new(1),
             login_id: watch::channel(0).0,
+            reconnect_request: watch::channel(()).0,
             login_lifecycle: Mutex::new(()),
             pending_lookups: Mutex::new(HashMap::new()),
         }

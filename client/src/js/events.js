@@ -17,6 +17,7 @@ import {
   clearSync,
   markReadIfViewing,
   resetToLogin,
+  requestReconnect,
   sendReadReceipt,
   refreshReadState,
   openPeer,
@@ -191,10 +192,16 @@ export async function setupEvents() {
     renderSidebar();
   });
 
-  await listen("pending-chats", (e) => {
+  await listen("pending-chats", ({ payload }) => {
+    if (!state.serverConnected || state.sessionId !== payload.session_id ||
+        state.connectionId !== payload.connection_id) return;
+    const incoming = payload.users.filter(({ id }) => !state.peers.has(id));
+    if (incoming.length === state.pending.size && incoming.every(({ id, username }) =>
+      state.pending.has(id) && state.nameToId.get(username) === id
+    )) return;
     state.pending.clear();
-    for (const info of e.payload) {
-      if (!state.peers.has(info.id)) state.pending.add(info.id);
+    for (const info of incoming) {
+      state.pending.add(info.id);
       state.nameToId.set(info.username, info.id);
       if (!state.profiles[info.id]) {
         state.profiles[info.id] = {
@@ -540,7 +547,7 @@ export async function setupEvents() {
     for (const peer of state.syncingPeers) clearSync(peer);
     renderSidebar();
     updateChatHeader();
-    toast("Server disconnected.");
+    toast("Server disconnected. Reconnecting…");
     void refreshOfflineDirectPeers();
   });
 
@@ -564,6 +571,12 @@ export async function setupEvents() {
       if (state.currentPeer === payload.peer) renderMessages();
     }
   });
+
+  window.addEventListener("online", requestReconnect);
+
+  window.setInterval(() => {
+    if (state.serverConnected) void invoke("list_pending").catch(() => {});
+  }, 15_000);
 
   // Recover read-marking whenever the user returns to the window/tab.
   // These are the safety net for the one-shot focus check at sync time.

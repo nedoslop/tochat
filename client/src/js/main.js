@@ -8,7 +8,7 @@ import {
   send,
   retryTextMessage,
   logout,
-  reloadUI,
+  requestReconnect,
   deleteAccount,
   openPeer,
   openNotes,
@@ -434,7 +434,7 @@ async function init() {
   };
   document.getElementById("reload-btn").onclick = () => {
     closeAllMenus();
-    reloadUI();
+    requestReconnect();
   };
   document.getElementById("logout-btn").onclick = () => {
     closeAllMenus();

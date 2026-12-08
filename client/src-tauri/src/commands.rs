@@ -64,6 +64,22 @@ pub async fn disconnect(state: State<'_, Arc<AppState>>) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub async fn request_reconnect(
+    session_id: u64,
+    connection_id: u64,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let _lifecycle = state.login_lifecycle.lock().await;
+    if session_id != 0 && *state.login_id.borrow() == session_id {
+        let ws = state.ws.lock().await;
+        if ws.as_ref().is_none_or(|socket| socket.id == connection_id) {
+            state.reconnect_request.send_replace(());
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn direct_chat_peers(
     state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<(i64, DirectRoute)>, String> {

@@ -38,6 +38,7 @@ pub fn run() {
             commands::register,
             commands::connect,
             commands::disconnect,
+            commands::request_reconnect,
             commands::direct_chat_peers,
             commands::is_window_focused,
             commands::check_notifications_enabled,

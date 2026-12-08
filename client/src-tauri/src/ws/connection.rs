@@ -299,6 +299,7 @@ fn install_socket(
         }),
     );
 
+    let mut network = state.reconnect_request.subscribe();
     let reader_state = state.clone();
     let reader = tokio::spawn(async move {
         let mut closed_by_server = false;
@@ -308,6 +309,7 @@ fn install_socket(
         loop {
             let message = tokio::select! {
                 biased;
+                _ = network.changed() => break,
                 result = time::timeout(RECEIVE_TIMEOUT, source.next()) => result.ok().flatten(),
                 _ = &mut writer_done => break,
             };
@@ -356,7 +358,7 @@ fn install_socket(
                         "connection_id": id,
                     }),
                 );
-                reconnect(&reader_state, login).await;
+                reconnect(&reader_state, login, network).await;
             }
         }
     });
@@ -373,9 +375,14 @@ fn install_socket(
     }
 }
 
-async fn reconnect(state: &Arc<AppState>, login: Arc<Login>) {
-    let Some(result) =
-        wait_for_reconnect(&login.credentials, login.id, state.login_id.subscribe()).await
+async fn reconnect(state: &Arc<AppState>, login: Arc<Login>, network: watch::Receiver<()>) {
+    let Some(result) = wait_for_reconnect(
+        &login.credentials,
+        login.id,
+        state.login_id.subscribe(),
+        network,
+    )
+    .await
     else {
         return;
     };
@@ -413,6 +420,7 @@ async fn wait_for_reconnect(
     credentials: &Credentials,
     id: u64,
     mut current: watch::Receiver<u64>,
+    mut network: watch::Receiver<()>,
 ) -> Option<Result<Authenticated, ConnectError>> {
     let mut wait = FIRST_RETRY;
     loop {
@@ -425,10 +433,15 @@ async fn wait_for_reconnect(
         };
         let result = tokio::select! {
             _ = current.changed() => return None,
+            changed = network.changed() => {
+                changed.ok()?;
+                wait = Duration::ZERO;
+                continue;
+            }
             result = attempt => result,
         };
         match result {
-            Err(ConnectError::Unavailable(_)) => wait = (wait * 2).min(MAX_RETRY),
+            Err(ConnectError::Unavailable(_)) => wait = (wait * 2).clamp(FIRST_RETRY, MAX_RETRY),
             other => return Some(other),
         }
     }
@@ -462,6 +475,7 @@ mod tests {
             authorization: HeaderValue::from_static("test:test"),
         };
         let (_login, current) = watch::channel(7);
+        let (_network, network) = watch::channel(());
         let existing_server_comes_back = async {
             time::sleep(FIRST_RETRY + Duration::from_millis(100)).await;
             let listener = TcpListener::bind(address).await.unwrap();
@@ -481,7 +495,7 @@ mod tests {
         };
         let (result, _server) = time::timeout(Duration::from_secs(8), async {
             tokio::join!(
-                wait_for_reconnect(&credentials, 7, current),
+                wait_for_reconnect(&credentials, 7, current, network),
                 existing_server_comes_back
             )
         })
@@ -493,18 +507,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restored_network_replaces_a_stalled_handshake() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let credentials = Credentials {
+            url: format!("ws://{}/login", listener.local_addr().unwrap()),
+            authorization: HeaderValue::from_static("test:test"),
+        };
+        let (_login, current) = watch::channel(7);
+        let (restored, network) = watch::channel(());
+        let server = async {
+            let (_stalled, _) = listener.accept().await.unwrap();
+            restored.send_replace(());
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let auth = json!({
+                "type": "auth_ok",
+                "user_id": 42,
+                "username": "test",
+                "last_seen": 0,
+            });
+            socket
+                .send(Message::Text(auth.to_string().into()))
+                .await
+                .unwrap();
+            socket
+        };
+        // Finish before the stale socket's eight-second handshake timeout.
+        let (result, _socket) = time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                wait_for_reconnect(&credentials, 7, current, network),
+                server
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result
+                .unwrap()
+                .map_err(ConnectError::message)
+                .unwrap()
+                .user_id,
+            42
+        );
+    }
+
+    #[tokio::test]
     async fn explicit_logout_cancels_the_reconnect_delay() {
         let credentials = Credentials {
             url: "ws://127.0.0.1:1/login".into(),
             authorization: HeaderValue::from_static("test:test"),
         };
         let (login, current) = watch::channel(7);
+        let (_network, network) = watch::channel(());
         let logout = async {
             time::sleep(Duration::from_millis(25)).await;
             login.send_replace(0);
         };
         let (result, ()) = time::timeout(Duration::from_millis(500), async {
-            tokio::join!(wait_for_reconnect(&credentials, 7, current), logout)
+            tokio::join!(
+                wait_for_reconnect(&credentials, 7, current, network),
+                logout
+            )
         })
         .await
         .unwrap();

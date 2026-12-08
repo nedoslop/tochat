@@ -62,11 +62,16 @@ export async function logout() {
   resetToLogin();
 }
 
-export async function reloadUI() {
+export async function requestReconnect() {
+  if (state.sessionId === null) return;
   try {
-    await invoke("disconnect");
-  } catch (_) {}
-  resetToLogin();
+    await invoke("request_reconnect", {
+      sessionId: state.sessionId,
+      connectionId: state.connectionId,
+    });
+  } catch (error) {
+    toast("Reconnect error: " + error);
+  }
 }
 
 export async function deleteAccount() {

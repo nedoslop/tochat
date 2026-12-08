@@ -60,7 +60,12 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64
             let _ = state.app.emit("peers", json!(peers));
         }
         ServerMsg::PendingChats { users } => {
-            let _ = state.app.emit("pending-chats", json!(users));
+            let _ = state.app.emit(
+                "pending-chats",
+                json!({
+                    "session_id": login_id, "connection_id": session_id, "users": users,
+                }),
+            );
         }
         ServerMsg::PeerOnline { user_id, status } => {
             let _ = state.app.emit(
