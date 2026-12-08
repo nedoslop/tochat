@@ -4,9 +4,9 @@
 
 
 [ ] TURN: test on separate macOS and Windows devices with direct UDP blocked.
-[ ] TURN: configure a trusted HTTPS/WSS endpoint and validate automatic credentials on the VPS.
 
 (Implemented)
+ [x] TURN: validate automatic credentials on a VPS with a trusted HTTPS/WSS endpoint.
  [x] TURN: issue and renew short-lived credentials for authenticated WSS sessions behind the TLS proxy.
  [x] TURN: negotiate the encrypted relay for opt-in clients with a keyed chat and prefer ready direct paths.
  [x] P2P text: preserve the per-message delivery route and show queued relay status separately from confirmed direct delivery.

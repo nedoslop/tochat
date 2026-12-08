@@ -397,53 +397,163 @@ delivery confirmations, and a single history entry for each message.
 ## HTTPS and WSS
 
 For remote sign-in, serve ToChat behind a TLS reverse proxy with a publicly
-trusted certificate. Forward POST `/register` and the WebSocket upgrade on
-GET `/login` to ToChat. Set **Server URL** to `https://chat.example.com`.
-The client validates the certificate and hostname, and uses `wss://` for
-WebSocket. Enter the final URL because registration does not follow redirects.
-HTTP can still be used with test accounts on a local server.
+trusted certificate. Enter the final HTTPS address as **Server URL**, for
+example `https://chat.example.com`. The client validates the certificate and
+uses WSS for `/login`. Registration sends the password to the configured
+`/register` URL and does not follow redirects.
 
-### Automatic TURN credentials
+ToChat stores accounts and relationships on the VPS. Each client stores its
+history and chat keys in a local database scoped to the Server URL. Switching
+from an HTTP address to HTTPS opens a separate local database for that URL.
 
-Use a same-host TLS reverse proxy and bind ToChat to a literal loopback
-address, such as `127.0.0.1`. Set `--turn-secret-file` to a protected file
-containing the same single-line secret as coturn's `static-auth-secret`.
-For systemd, copy the secret with `LoadCredential=turn-secret:/path/to/secret`
-and pass `--turn-secret-file %d/turn-secret` to ToChat. Generate one secret
-for the pair of services and keep it out of source control and logs.
+### Deploy ToChat and TURN on a VPS
+
+This example runs Nginx, ToChat, and coturn on one Linux VPS. Replace
+`203.0.113.10` with its public IPv4 address. Configure coturn with the same
+listener, relay addresses, and port range that ToChat advertises. Keep coturn
+allocation quotas and restrict relay peers to the addresses in your deployment.
+
+| Port | Service |
+| --- | --- |
+| TCP 443 | Nginx HTTPS and WSS |
+| TCP 80 | ACME HTTP challenge, when using an HTTP-validated certificate |
+| TCP 8080 | Optional legacy HTTP and WebSocket on Nginx |
+| TCP 18080 | ToChat backend bound to `127.0.0.1` |
+| UDP 3478 | STUN |
+| UDP 3479, 49300–49331 | TURN listener and relay sockets |
+
+Build the release from the intended revision, then install it on the VPS.
+When updating an existing deployment, back up SQLite and keep the service's
+existing database path.
 
 ```sh
-cargo run --locked --manifest-path server/Cargo.toml -- \
-  --host 127.0.0.1 --port 8080 --db /path/to/chat.db \
-  --stun-server 203.0.113.10:3478 --turn-server 203.0.113.10:3479 \
-  --turn-secret-file /path/to/turn-secret
+cargo build --locked --release --manifest-path server/Cargo.toml -j 1
+sudo install -m 0755 server/target/release/chat-server /usr/local/bin/tochat-server
 ```
 
-In the Nginx TLS virtual host, proxy registration and WebSocket upgrades.
-Overwrite `X-Forwarded-Proto` with the scheme Nginx negotiated. Treat programs
-that can connect directly to the loopback listener as trusted. Keep the
-backend off the public interface.
+Save the same single-line secret as coturn's `static-auth-secret` in
+`/etc/tochat/turn-secret` with root ownership and mode `0600`. The systemd
+service makes that secret available to its dynamic user. Use the existing unit
+name and database path when adapting this example.
+
+```ini
+[Unit]
+Description=ToChat WebSocket server
+After=network.target
+
+[Service]
+Type=exec
+DynamicUser=yes
+StateDirectory=tochat
+LoadCredential=turn-secret:/etc/tochat/turn-secret
+ExecStart=/usr/local/bin/tochat-server --host 127.0.0.1 --port 18080 --db /var/lib/tochat/chat.db --stun-server 203.0.113.10:3478 --turn-server 203.0.113.10:3479 --turn-relay-min 49300 --turn-relay-max 49331 --turn-secret-file %d/turn-secret
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+```
+
+### Configure the TLS reverse proxy
+
+Place these locations in `/etc/nginx/snippets/tochat-proxy.conf`. Nginx must
+overwrite `X-Forwarded-Proto` with the scheme of its own client connection.
+Only trusted programs on the VPS should be able to reach the ToChat backend.
+See [Nginx WebSocket proxying](https://nginx.org/en/docs/http/websocket.html).
 
 ```nginx
 location = /register {
-    proxy_pass http://127.0.0.1:8080;
+    proxy_pass http://127.0.0.1:18080;
 }
 location = /login {
-    proxy_pass http://127.0.0.1:8080;
+    proxy_pass http://127.0.0.1:18080;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
     proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_read_timeout 90s;
+    proxy_send_timeout 90s;
+}
+location / { return 404; }
+```
+
+Include the snippet in the TLS virtual host after obtaining a certificate.
+If old clients need the HTTP URL, include the same snippet in a separate
+Nginx virtual host on port 8080. The backend remains on loopback.
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name chat.example.com;
+    ssl_certificate /etc/letsencrypt/live/tochat-vps/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/tochat-vps/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    include /etc/nginx/snippets/tochat-proxy.conf;
 }
 ```
 
-Use a trusted HTTPS Server URL on both updated clients. The server issues
-one-hour TURN credentials after successful WSS authentication, then sends
-an update every 45 minutes on that WebSocket. The client keeps the credentials
+For an IP-only VPS, use the public IPv4 as the certificate identifier and as
+`server_name`. Let’s Encrypt issues short-lived IP certificates. Certbot 5.4
+or later supports validation through an Nginx webroot. Serve
+`/.well-known/acme-challenge/` from `/var/www/tochat-acme` on port 80. Enable
+Certbot's renewal timer and install a deploy hook that runs `nginx -t -q`
+followed by `systemctl reload nginx` on successful renewal. See the
+[Let's Encrypt IP certificate instructions](https://letsencrypt.org/2026/03/11/shorter-certs-certbot).
+
+```nginx
+server {
+    listen 80;
+    server_name 203.0.113.10;
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/tochat-acme;
+        try_files $uri =404;
+    }
+    location / { return 404; }
+}
+```
+
+```sh
+sudo certbot certonly --preferred-profile shortlived --webroot \
+  --webroot-path /var/www/tochat-acme --ip-address 203.0.113.10 \
+  --cert-name tochat-vps
+sudo certbot renew --cert-name tochat-vps --dry-run --run-deploy-hooks \
+  --no-random-sleep-on-renew
+```
+
+Validate and reload Nginx, then start `tochat.service` or restart the existing
+service to apply an update. Check the service and its journal.
+
+```sh
+sudo nginx -t
+sudo systemctl reload nginx
+sudo systemctl daemon-reload
+sudo systemctl enable tochat
+sudo systemctl restart tochat
+systemctl is-enabled tochat
+systemctl is-active tochat nginx
+sudo journalctl -u tochat -u nginx -n 50
+```
+
+An external GET to HTTPS `/login`
+returns HTTP 400 without a WebSocket upgrade. Sign in with a test account from
+another network to verify the authenticated WebSocket path.
+
+### Automatic TURN credentials
+
+Use the same trusted HTTPS Server URL on both updated clients. The server
+issues one-hour TURN credentials after WSS authentication, then sends an
+update every 45 minutes on that connection. The client keeps the credentials
 in memory for new allocations. Existing TURN routes continue using their
 current allocations. The three-line credential file still works for separate
-manual tests and clients using the previous negotiation. Apply coturn allocation
-quotas and restrict relay peers to the addresses used by your TURN deployment.
+manual tests and clients using the previous negotiation.
+
+For a two-device test, leave `TOCHAT_TURN_CREDENTIALS` unset and sign in with
+different test accounts on Mac and Windows. Set the same **Pre-shared key**
+and open one chat on both devices. Use different networks with access to
+coturn and no usable direct route. Wait for **TURN relay**, send messages in
+both directions, and check delivery confirmations. Stop only the test ToChat
+while coturn stays online. Repeat the exchange and check that each new message
+appears once in history.
 
 ## Release preparation
 
