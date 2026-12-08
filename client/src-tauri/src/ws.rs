@@ -1,4 +1,4 @@
-use crate::db::{LocalMsg, MsgRow};
+use crate::db::{DeliveryRoute, LocalMsg, MsgRow};
 use crate::protocol::{ClientMsg, ServerMsg, StoredMsg, UserStatus};
 use crate::sound::play_notification_chirp;
 use crate::state::AppState;
@@ -305,7 +305,7 @@ async fn handle_incoming(
     payload: String,
 ) {
     let (stored, is_plaintext) = state.decode_from_wire(from, &payload).await;
-    let message = LocalMsg {
+    let mut message = LocalMsg {
         id,
         ts,
         edit_ts,
@@ -315,10 +315,13 @@ async fn handle_incoming(
         plaintext: is_plaintext,
         read: false,
         direct_pending: false,
+        delivery_route: (edit_ts == ts).then_some(DeliveryRoute::Server),
     };
     if let Ok(db) = state.active_db().await {
-        if matches!(db.store_relay_message(from, &message).await, Ok(false)) {
-            return;
+        match db.store_relay_message(from, &message).await {
+            Ok(Some(saved)) => message = saved,
+            Ok(None) => return,
+            Err(_) => {}
         }
     }
     publish_incoming(state, from, &message).await;
@@ -338,6 +341,7 @@ pub(crate) async fn publish_incoming(state: &Arc<AppState>, from: i64, message: 
             "kind": message.kind,
             "payload": message.payload,
             "plaintext": message.plaintext,
+            "delivery_route": message.delivery_route,
             "read": message.read,
             "window_focused": window_focused,
             "windowFocused": window_focused,

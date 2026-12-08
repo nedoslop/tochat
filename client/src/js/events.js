@@ -1,6 +1,6 @@
 import { refreshLanDiscovery } from "./lan.js";
 import { invoke, listen } from "./api.js";
-import { state, NOTES_PEER, INITIAL_LIMIT, persistMyStatus } from "./state.js";
+import { state, NOTES_PEER, INITIAL_LIMIT, persistMyStatus, preserveDeliveryRoute } from "./state.js";
 import { toast, avatarColor, initial } from "./utils.js";
 import { showAlert } from "./dialog.js";
 import {
@@ -63,7 +63,7 @@ function mergeIntoCache(peerId, incoming) {
   const existing = state.msgCache[peerId] || [];
   const byId = new Map();
   for (const m of existing) byId.set(m.id, m);
-  for (const m of incoming) byId.set(m.id, m);
+  for (const m of incoming) byId.set(m.id, preserveDeliveryRoute(byId.get(m.id), m));
   const merged = [...byId.values()].sort(
     (a, b) => a.ts - b.ts || a.edit_ts - b.edit_ts,
   );
@@ -338,13 +338,14 @@ export async function setupEvents() {
       edit_ts: m.edit_ts,
       kind: m.kind,
       payload: m.payload,
-      read: windowFocused && state.currentPeer === peerId,
+      delivery_route: m.delivery_route,
+      read: !!m.read || (windowFocused && state.currentPeer === peerId),
     };
-    if (idx >= 0) state.msgCache[peerId][idx] = entry;
+    if (idx >= 0) state.msgCache[peerId][idx] = preserveDeliveryRoute(state.msgCache[peerId][idx], entry);
     else state.msgCache[peerId].push(entry);
 
     const isOpen = state.currentPeer === peerId;
-    if (!isOpen || !windowFocused) {
+    if (idx < 0 && (!isOpen || !windowFocused)) {
       state.unread[peerId] = (state.unread[peerId] || 0) + 1;
       void updateBadge();
     }
@@ -573,7 +574,8 @@ export async function setupEvents() {
   await listen("direct-delivery-confirmed", ({ payload }) => {
     if (state.sessionId !== payload.session_id) return;
     const message = state.msgCache[payload.peer]?.find((item) => item.id === payload.id);
-    if (message?.direct_pending) {
+    if (message) {
+      message.delivery_route = payload.delivery_route;
       message.direct_pending = false;
       if (state.currentPeer === payload.peer) renderMessages();
     }

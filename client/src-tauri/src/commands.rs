@@ -8,7 +8,7 @@ use tauri_plugin_dialog::DialogExt;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::crypto::{decode_psk, validate_secret, EncryptionConfig, EncryptionMethod};
-use crate::db::{Database, LocalMsg};
+use crate::db::{Database, DeliveryRoute, LocalMsg};
 use crate::p2p::{
     check_connection, DirectMessage, DirectRoute, DirectSender, LanProbe, PeerSignal,
     SecureLanProbe, TextFrame,
@@ -311,7 +311,7 @@ async fn run_transport_probe(
         };
         let db = state.active_db().await?;
         let login_id = *state.login_id.borrow();
-        let handler = direct_frame_handler(state, db, login_id, peer);
+        let handler = direct_frame_handler(state, db, login_id, peer, transport.route());
         if automatic {
             state
                 .direct_sessions
@@ -421,13 +421,11 @@ async fn run_lan_discovery(
             if !current.is_current_task() {
                 return;
             }
+            let handler =
+                direct_frame_handler(&state, db.clone(), session_id, peer, transport.route());
             state
                 .direct_sessions
-                .start_if_absent(
-                    peer,
-                    transport,
-                    direct_frame_handler(&state, db.clone(), session_id, peer),
-                )
+                .start_if_absent(peer, transport, handler)
                 .await;
             continue;
         }
@@ -476,13 +474,24 @@ async fn run_internet_discovery(
     }
 }
 
+impl From<DirectRoute> for DeliveryRoute {
+    fn from(route: DirectRoute) -> Self {
+        match route {
+            DirectRoute::Lan => Self::Lan,
+            DirectRoute::Internet => Self::Internet,
+        }
+    }
+}
+
 fn direct_frame_handler(
     state: &Arc<AppState>,
     db: Arc<Database>,
     login_id: u64,
     peer: i64,
+    route: DirectRoute,
 ) -> impl Fn(TextFrame) -> futures_util::future::BoxFuture<'static, bool> + Send + use<> {
     let app_state = Arc::downgrade(state);
+    let delivery_route = DeliveryRoute::from(route);
     move |frame| {
         let db = db.clone();
         let app_state = app_state.clone();
@@ -492,7 +501,8 @@ fn direct_frame_handler(
             };
             match frame {
                 TextFrame::Message(message) => {
-                    let local = LocalMsg::new_text(message.id, message.ts, "in", message.text);
+                    let mut local = LocalMsg::new_text(message.id, message.ts, "in", message.text);
+                    local.delivery_route = Some(delivery_route);
                     match db.store_direct_text(peer, &local).await {
                         Ok(inserted) => {
                             if inserted {
@@ -507,17 +517,25 @@ fn direct_frame_handler(
                     }
                 }
                 TextFrame::Receipt { id } => {
-                    if matches!(db.clear_direct_pending(peer, &id).await, Ok(true)) {
-                        let _ = state.app.emit(
-                            "direct-delivery-confirmed",
-                            json!({
-                                "session_id": login_id,
-                                "peer": peer,
-                                "id": id,
-                            }),
-                        );
+                    match db.confirm_direct_delivery(peer, &id, delivery_route).await {
+                        Ok(true) => {
+                            let _ = state.app.emit(
+                                "direct-delivery-confirmed",
+                                json!({
+                                    "session_id": login_id,
+                                    "peer": peer,
+                                    "id": id,
+                                    "delivery_route": delivery_route,
+                                }),
+                            );
+                            true
+                        }
+                        Ok(false) => true,
+                        Err(_) => {
+                            eprintln!("[p2p direct] peer={peer} receipt=storage_error");
+                            false
+                        }
                     }
-                    true
                 }
                 TextFrame::Test { text } if cfg!(debug_assertions) => {
                     let _ = state
@@ -577,7 +595,6 @@ pub async fn send_message(
     Ok(TextSendResult {
         message,
         direct_delivery: (to > 0).then_some(DirectDelivery::Relayed),
-        direct_route: None,
     })
 }
 
@@ -617,8 +634,7 @@ async fn send_saved_text(
     retry: bool,
 ) -> Result<TextSendResult, String> {
     let mut attempted = false;
-    let mut confirmed_route = None;
-    for (route, sender) in senders {
+    for (_, sender) in senders {
         let wire = DirectMessage {
             id: message.id.clone(),
             ts: message.ts,
@@ -632,7 +648,6 @@ async fn send_saved_text(
             tokio::time::timeout(Duration::from_secs(6), receipt).await,
             Ok(Ok(()))
         ) {
-            confirmed_route = Some(route);
             break;
         }
     }
@@ -641,7 +656,7 @@ async fn send_saved_text(
         .get_message(peer, &message.id)
         .await
         .unwrap_or_else(|| message.clone());
-    let direct_delivery = if confirmed_route.is_some() || !latest.direct_pending {
+    let direct_delivery = if latest.delivery_route.is_some_and(DeliveryRoute::is_direct) {
         DirectDelivery::Confirmed
     } else {
         // Preserve the message ID and timestamp across routes. A late copy or
@@ -654,11 +669,9 @@ async fn send_saved_text(
         };
         match relayed {
             Ok(()) => {
-                if !attempted && !retry {
-                    db.clear_direct_pending(peer, &message.id)
-                        .await
-                        .map_err(|error| error.to_string())?;
-                }
+                let _ = db
+                    .mark_server_queued(peer, &message.id, !attempted && !retry)
+                    .await;
                 DirectDelivery::Relayed
             }
             Err(_) if attempted => DirectDelivery::Unconfirmed,
@@ -672,10 +685,14 @@ async fn send_saved_text(
     };
 
     let message = db.get_message(peer, &message.id).await.unwrap_or(message);
+    let direct_delivery = if message.delivery_route.is_some_and(DeliveryRoute::is_direct) {
+        DirectDelivery::Confirmed
+    } else {
+        direct_delivery
+    };
     Ok(TextSendResult {
         message,
         direct_delivery: Some(direct_delivery),
-        direct_route: confirmed_route,
     })
 }
 
@@ -704,8 +721,6 @@ pub struct TextSendResult {
     message: LocalMsg,
     #[serde(skip_serializing_if = "Option::is_none")]
     direct_delivery: Option<DirectDelivery>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    direct_route: Option<DirectRoute>,
 }
 
 #[derive(Serialize)]
@@ -764,6 +779,7 @@ pub async fn send_media(
             plaintext: true,
             read: true,
             direct_pending: false,
+            delivery_route: None,
         });
     }
     let id = random_id();
@@ -779,6 +795,7 @@ pub async fn send_media(
         plaintext: true,
         read: false,
         direct_pending: false,
+        delivery_route: Some(DeliveryRoute::Server),
     })
 }
 
@@ -794,11 +811,11 @@ pub async fn edit_message(
     }
     let db = state.active_db().await?;
     // Primary-key lookup, NOT a full-chat load (media chats are huge).
-    let (ts, kind, read) = db
+    let (ts, kind, read, delivery_route) = db
         .get_message(peer, &id)
         .await
-        .map(|m| (m.ts, m.kind, m.read))
-        .unwrap_or_else(|| (now_ms(), "text".into(), false));
+        .map(|m| (m.ts, m.kind, m.read, m.delivery_route))
+        .unwrap_or_else(|| (now_ms(), "text".into(), false, None));
     let k = kind_from_str(&kind);
     let edit_ts = now_ms();
     if peer == NOTES_PEER {
@@ -835,6 +852,7 @@ pub async fn edit_message(
             plaintext: true,
             read: true,
             direct_pending: false,
+            delivery_route: None,
         });
     }
     send_outgoing(&state, peer, &id, ts, edit_ts, k, &text, true).await?;
@@ -848,6 +866,7 @@ pub async fn edit_message(
         plaintext: true,
         read,
         direct_pending: false,
+        delivery_route,
     })
 }
 
@@ -858,11 +877,11 @@ pub async fn delete_message(
     state: State<'_, Arc<AppState>>,
 ) -> Result<LocalMsg, String> {
     let db = state.active_db().await?;
-    let (ts, kind, read) = db
+    let (ts, kind, read, delivery_route) = db
         .get_message(peer, &id)
         .await
-        .map(|m| (m.ts, m.kind, m.read))
-        .unwrap_or_else(|| (now_ms(), "text".into(), false));
+        .map(|m| (m.ts, m.kind, m.read, m.delivery_route))
+        .unwrap_or_else(|| (now_ms(), "text".into(), false, None));
     let k = kind_from_str(&kind);
     let edit_ts = now_ms();
     if peer == NOTES_PEER {
@@ -899,6 +918,7 @@ pub async fn delete_message(
             plaintext: true,
             read: true,
             direct_pending: false,
+            delivery_route: None,
         });
     }
     send_outgoing(&state, peer, &id, ts, edit_ts, k, "", true).await?;
@@ -912,6 +932,7 @@ pub async fn delete_message(
         plaintext: true,
         read,
         direct_pending: false,
+        delivery_route,
     })
 }
 
@@ -964,6 +985,8 @@ async fn send_outgoing(
         db.clear_direct_pending(to, id)
             .await
             .map_err(|error| error.to_string())?;
+    } else {
+        let _ = db.mark_server_queued(to, id, true).await;
     }
     Ok(())
 }

@@ -74,8 +74,13 @@ and send new text in both directions.
 
 For new chat text up to 8 KiB, the client tries a ready LAN session, a ready
 direct Internet session, and then the ToChat WebSocket relay. Each attempt
-uses the same message ID. A direct receipt confirms delivery. WebSocket
-relay confirms that the message was queued for the server.
+uses the same message ID. The chat history shows **Direct LAN** or
+**Direct Internet** after a direct receipt. Incoming messages retain the
+route on which the client first received them. **Server · Queued** means
+the sender queued the message for relay. Read receipts are shown separately.
+The first recorded direct receipt can replace a queued relay label. The
+recorded route survives edits and restarts. Old history without recorded
+route information has no route label.
 
 To test switching routes, open the same keyed chat on both updated clients
 on different networks. Wait for **Direct Internet** and send text. Move

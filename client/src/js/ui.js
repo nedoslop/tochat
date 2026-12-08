@@ -1,4 +1,4 @@
-import { state, NOTES_PEER, displayName, avatarFor } from "./state.js";
+import { state, NOTES_PEER, displayName, avatarFor, deliveryRouteLabel } from "./state.js";
 import {
   avatarColor,
   initial,
@@ -355,15 +355,22 @@ export function updateReadIndicators(peer) {
       `.msg[data-id="${cssEscape(m.id)}"] .msg-time`,
     );
     if (!node) continue;
-    const label = outgoingTimeLabel(m);
+    const label = messageTimeLabel(m);
     if (node.textContent !== label) node.textContent = label;
   }
 }
 
-function outgoingTimeLabel(message) {
+function messageTimeLabel(message, deleted = false) {
   const time = formatTime(message.ts);
-  if (message.direct_pending) return time + " · Unconfirmed";
-  return time + (message.read ? "  ✓✓" : "  ✓");
+  if (deleted) return time;
+  const route = deliveryRouteLabel(message.delivery_route);
+  const label = route ? `${time} · ${route}` : time;
+  if (message.direction !== "out") return label;
+  if (message.delivery_route === "server") {
+    return message.read ? label + "  ✓✓" : label + " · Queued";
+  }
+  if (message.direct_pending) return label + " · Unconfirmed";
+  return label + (message.read ? "  ✓✓" : "  ✓");
 }
 
 function emptyState(icon, title, sub) {
@@ -503,9 +510,7 @@ function messageEl(m, peer, isFresh = false) {
 
   const time = document.createElement("div");
   time.className = "msg-time";
-  time.textContent = m.direction === "out" && !deleted
-    ? outgoingTimeLabel(m)
-    : formatTime(m.ts);
+  time.textContent = messageTimeLabel(m, deleted);
 
   div.appendChild(body);
   div.appendChild(time);

@@ -107,6 +107,10 @@ impl DirectTransport {
         }
     }
 
+    pub fn route(&self) -> DirectRoute {
+        self.route
+    }
+
     async fn maintain<F>(
         self,
         peer: i64,
@@ -226,8 +230,8 @@ impl DirectTransport {
                                         let message = match &frame {
                                             TextFrame::Receipt { id } => {
                                                 let receipt = receipts.remove(id);
-                                                on_frame(frame).await;
-                                                if let Some(receipt) = receipt {
+                                                let recorded = on_frame(frame).await;
+                                                if let Some(receipt) = receipt.filter(|_| recorded) {
                                                     if let (Some(from), Some(hash)) = (local, receipt.hash) {
                                                         log_message("delivered", from, source, hash);
                                                     }
@@ -519,7 +523,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::db::{Database, LocalMsg};
+    use crate::db::{Database, DeliveryRoute, LocalMsg};
     use crate::util::random_id;
 
     async fn transport_pair(route: DirectRoute) -> (DirectTransport, DirectTransport) {
@@ -603,10 +607,18 @@ mod tests {
             events: mpsc::UnboundedSender<String>,
             frame: TextFrame,
         ) -> bool {
-            let TextFrame::Message(message) = frame else {
-                return false;
+            let message = match frame {
+                TextFrame::Message(message) => message,
+                TextFrame::Receipt { id } => {
+                    return db
+                        .confirm_direct_delivery(peer, &id, DeliveryRoute::Internet)
+                        .await
+                        .is_ok()
+                }
+                TextFrame::Test { .. } => return false,
             };
-            let row = LocalMsg::new_text(message.id, message.ts, "in", message.text);
+            let mut row = LocalMsg::new_text(message.id, message.ts, "in", message.text);
+            row.delivery_route = Some(DeliveryRoute::Internet);
             match db.store_direct_text(peer, &row).await {
                 Ok(inserted) => {
                     if inserted {
@@ -666,8 +678,9 @@ mod tests {
             for (db, peer, message) in
                 [(&alice_db, 20, &alice_message), (&bob_db, 10, &bob_message)]
             {
-                let local =
+                let mut local =
                     LocalMsg::new_text(message.id.clone(), message.ts, "out", message.text.clone());
+                local.direct_pending = true;
                 assert!(db.store_direct_text(peer, &local).await.unwrap());
             }
             let (to_bob, to_alice) = tokio::join!(
@@ -700,6 +713,15 @@ mod tests {
                     .payload,
                 "Привет"
             );
+
+            for (db, peer) in [(&alice_db, 20), (&bob_db, 10)] {
+                let rows = db.get_messages(peer, None, None).await;
+                assert_eq!(rows.len(), 2);
+                for row in rows {
+                    assert_eq!(row.delivery_route, Some(DeliveryRoute::Internet));
+                    assert!(!row.direct_pending);
+                }
+            }
 
             let mut conflicting = alice_message.clone();
             conflicting.ts += 1;

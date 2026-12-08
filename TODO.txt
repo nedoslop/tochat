@@ -2,9 +2,9 @@
 [ ] Client: fix theme chaging when running multiple instances on the same PC (theme changes partially) + fix selected white theme at startup when system theme is dark (win32)
 
 
-[ ] P2P text: Record the confirmed delivery route per message and display Direct LAN, Direct Internet, or Server in history. Keep pending deliveries identifiable during retries.
 
 (Implemented)
+ [x] P2P text: preserve the per-message delivery route and show queued relay status separately from confirmed direct delivery.
  [x] P2P text: prefer LAN, negotiate an Internet route for an open keyed chat, and fall back to WebSocket relay.
  [x] P2P LAN: discover the peer in the open keyed chat via authenticated UDP broadcast with retry backoff.
  [x] Add loading circle when syncing messages

@@ -7,6 +7,8 @@ import {
   INITIAL_LIMIT,
   totalUnread,
   displayName,
+  deliveryRouteLabel,
+  preserveDeliveryRoute,
 } from "./state.js";
 import { toast, dataUrlBytes, extFromDataUrl } from "./utils.js";
 import { showConfirm, showPrompt } from "./dialog.js";
@@ -252,7 +254,7 @@ export async function unblockUser(userId) {
 function mergeSent(peerId, msg) {
   const cache = state.msgCache[peerId] || (state.msgCache[peerId] = []);
   const idx = cache.findIndex((x) => x.id === msg.id);
-  if (idx >= 0) cache[idx] = msg;
+  if (idx >= 0) cache[idx] = preserveDeliveryRoute(cache[idx], msg);
   else cache.push(msg);
 }
 
@@ -260,8 +262,7 @@ let sendingText = false;
 
 function showDirectDelivery(msg) {
   if (msg.direct_delivery === "confirmed") {
-    const route = msg.direct_route === "lan" ? "Direct LAN" :
-      msg.direct_route === "internet" ? "Direct Internet" : null;
+    const route = deliveryRouteLabel(msg.delivery_route);
     toast(route ? `Delivered via ${route}.` : "Delivered directly.");
   } else if (msg.direct_delivery === "unconfirmed") {
     toast("Direct delivery could not be confirmed.");

@@ -1,6 +1,31 @@
 export const NOTES_PEER = 0;
 export const INITIAL_LIMIT = 50;
 
+const DELIVERY_ROUTE_LABELS = {
+  lan: "Direct LAN",
+  internet: "Direct Internet",
+  server: "Server",
+};
+
+export function deliveryRouteLabel(route) {
+  return DELIVERY_ROUTE_LABELS[route] ?? "";
+}
+
+export function preserveDeliveryRoute(current, incoming) {
+  const route = current?.delivery_route;
+  if (!route) return incoming;
+  const direct = route === "lan" || route === "internet";
+  // A receipt can update the cache while an older send or history snapshot is in flight.
+  if (!incoming.delivery_route || (direct && incoming.delivery_route === "server")) {
+    return {
+      ...incoming,
+      delivery_route: route,
+      direct_pending: direct ? false : incoming.direct_pending,
+    };
+  }
+  return incoming;
+}
+
 const STATUS_KEY = "chat_my_status";
 const VALID_STATUS = new Set(["online", "away", "busy", "invisible"]);
 
