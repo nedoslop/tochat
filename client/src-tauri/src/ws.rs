@@ -28,6 +28,17 @@ async fn close_p2p(state: &AppState, session_id: u64, matches_peer: impl Fn(i64)
     true
 }
 
+async fn finish_profile_lookup(state: &AppState, session_id: u64, name: &str, id: Option<i64>) {
+    let mut ws = state.ws.lock().await;
+    if let Some(session) = ws.as_mut().filter(|session| session.id == session_id) {
+        if let Some(waiters) = session.profile_lookups.remove(name) {
+            for waiter in waiters {
+                let _ = waiter.send(id);
+            }
+        }
+    }
+}
+
 async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64, login_id: u64) {
     match sm {
         ServerMsg::AuthOk { .. } => {}
@@ -60,6 +71,12 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64
             let _ = state.app.emit("peers", json!(peers));
         }
         ServerMsg::PendingChats { users } => {
+            let mut ws = state.ws.lock().await;
+            let Some(session) = ws.as_mut().filter(|session| session.id == session_id) else {
+                return;
+            };
+            session.pending_requested = false;
+            drop(ws);
             let _ = state.app.emit(
                 "pending-chats",
                 json!({
@@ -147,10 +164,7 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64
                 .strip_prefix("user '")
                 .and_then(|s| s.strip_suffix("' does not exist"))
             {
-                let mut lookups = state.pending_lookups.lock().await;
-                if let Some(tx) = lookups.remove(name) {
-                    let _ = tx.send(None);
-                }
+                finish_profile_lookup(state, session_id, name, None).await;
             }
             let _ = state.app.emit("error", json!(msg));
         }
@@ -201,12 +215,7 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64
                 )
                 .await;
             }
-            {
-                let mut lookups = state.pending_lookups.lock().await;
-                if let Some(tx) = lookups.remove(&username) {
-                    let _ = tx.send(Some(user_id));
-                }
-            }
+            finish_profile_lookup(state, session_id, &username, Some(user_id)).await;
             let _ = state.app.emit(
                 "profile",
                 json!({

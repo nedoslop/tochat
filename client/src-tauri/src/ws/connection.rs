@@ -1,4 +1,4 @@
-use std::net::{IpAddr, SocketAddrV4};
+use std::net::{IpAddr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,12 +23,59 @@ use super::handle_server_msg;
 
 const MAX_WS_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
-const PING_INTERVAL: Duration = Duration::from_secs(20);
-const RECEIVE_TIMEOUT: Duration = Duration::from_secs(50);
+const PING_INTERVAL: Duration = Duration::from_secs(5);
+const RECEIVE_TIMEOUT: Duration = Duration::from_secs(12);
+const SEND_TIMEOUT: Duration = Duration::from_secs(8);
+const ROUTE_POLL: Duration = Duration::from_secs(2);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
-const MAX_RETRY: Duration = Duration::from_secs(20);
+const MAX_RETRY: Duration = Duration::from_secs(8);
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+// A UDP connect selects the kernel's current route without sending a packet.
+struct RouteMonitor {
+    remote: Option<SocketAddr>,
+    source: Option<IpAddr>,
+    poll: time::Interval,
+}
+
+impl RouteMonitor {
+    fn new(remote: Option<SocketAddr>) -> Self {
+        let mut poll = time::interval_at(Instant::now() + ROUTE_POLL, ROUTE_POLL);
+        poll.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        Self {
+            remote,
+            source: remote.and_then(route_source),
+            poll,
+        }
+    }
+
+    async fn changed(&mut self) {
+        let Some(remote) = self.remote else {
+            return std::future::pending().await;
+        };
+        loop {
+            self.poll.tick().await;
+            let source = route_source(remote);
+            if source != self.source {
+                self.source = source;
+                return;
+            }
+        }
+    }
+}
+
+fn route_source(remote: SocketAddr) -> Option<IpAddr> {
+    let bind = if remote.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = UdpSocket::bind(bind).ok()?;
+    socket.connect(remote).ok()?;
+    let ip = socket.local_addr().ok()?.ip().to_canonical();
+    (!ip.is_unspecified()).then_some(ip)
+}
 
 struct Credentials {
     url: String,
@@ -136,13 +183,13 @@ async fn clear_account(state: &AppState) {
     *state.me.write().await = None;
     *state.server_url.write().await = None;
     state.encryption.write().await.clear();
-    state.pending_lookups.lock().await.clear();
 }
 
 async fn shutdown_current_session(state: &AppState) {
     let old = {
         let mut ws = state.ws.lock().await;
         let old = ws.take();
+        state.connection_id.send_replace(None);
         state.close_direct_sessions(|_| true).await;
         old
     };
@@ -254,6 +301,11 @@ fn install_socket(
         }
         _ => None,
     };
+    let remote = match connection.socket.get_ref() {
+        MaybeTlsStream::Plain(tcp) => tcp.peer_addr().ok(),
+        _ => None,
+    };
+    let mut route = RouteMonitor::new(remote);
     let (mut sink, mut source) = connection.socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ClientMsg>();
     let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -267,6 +319,7 @@ fn install_socket(
         ping.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
             let frame = tokio::select! {
+                _ = route.changed() => break,
                 Some(payload) = pong_rx.recv() => Message::Pong(payload.into()),
                 msg = rx.recv() => {
                     let Some(msg) = msg else { break };
@@ -275,7 +328,21 @@ fn install_socket(
                 }
                 _ = ping.tick() => Message::Ping(Vec::new().into()),
             };
-            if sink.send(frame).await.is_err() {
+            let send = async {
+                if matches!(frame, Message::Ping(_) | Message::Pong(_)) {
+                    matches!(
+                        time::timeout(SEND_TIMEOUT, sink.send(frame)).await,
+                        Ok(Ok(()))
+                    )
+                } else {
+                    sink.send(frame).await.is_ok()
+                }
+            };
+            let sent = tokio::select! {
+                _ = route.changed() => false,
+                sent = send => sent,
+            };
+            if !sent {
                 break;
             }
         }
@@ -283,6 +350,7 @@ fn install_socket(
         let _ = sink.close().await;
     });
 
+    state.connection_id.send_replace(Some(id));
     let event = if resume_status.is_some() {
         "server-reconnected"
     } else {
@@ -343,6 +411,7 @@ fn install_socket(
         let lost = {
             let mut ws = reader_state.ws.lock().await;
             if ws.as_ref().is_some_and(|session| session.id == id) {
+                reader_state.connection_id.send_replace(None);
                 ws.take()
             } else {
                 None
@@ -359,7 +428,7 @@ fn install_socket(
                         "connection_id": id,
                     }),
                 );
-                reconnect(&reader_state, login, network).await;
+                reconnect(&reader_state, login, network, remote).await;
             }
         }
     });
@@ -371,17 +440,25 @@ fn install_socket(
         local_ipv4,
         stun_server,
         lan_probe: None,
+        profile_lookups: Default::default(),
+        pending_requested: true,
         reader,
         writer,
     }
 }
 
-async fn reconnect(state: &Arc<AppState>, login: Arc<Login>, network: watch::Receiver<()>) {
+async fn reconnect(
+    state: &Arc<AppState>,
+    login: Arc<Login>,
+    network: watch::Receiver<()>,
+    remote: Option<SocketAddr>,
+) {
     let Some(result) = wait_for_reconnect(
         &login.credentials,
         login.id,
         state.login_id.subscribe(),
         network,
+        RouteMonitor::new(remote),
     )
     .await
     else {
@@ -422,6 +499,7 @@ async fn wait_for_reconnect(
     id: u64,
     mut current: watch::Receiver<u64>,
     mut network: watch::Receiver<()>,
+    mut route: RouteMonitor,
 ) -> Option<Result<Authenticated, ConnectError>> {
     let mut wait = FIRST_RETRY;
     loop {
@@ -436,6 +514,10 @@ async fn wait_for_reconnect(
             _ = current.changed() => return None,
             changed = network.changed() => {
                 changed.ok()?;
+                wait = Duration::ZERO;
+                continue;
+            }
+            _ = route.changed() => {
                 wait = Duration::ZERO;
                 continue;
             }
@@ -496,7 +578,7 @@ mod tests {
         };
         let (result, _server) = time::timeout(Duration::from_secs(8), async {
             tokio::join!(
-                wait_for_reconnect(&credentials, 7, current, network),
+                wait_for_reconnect(&credentials, 7, current, network, RouteMonitor::new(None)),
                 existing_server_comes_back
             )
         })
@@ -536,7 +618,57 @@ mod tests {
         // Finish before the stale socket's eight-second handshake timeout.
         let (result, _socket) = time::timeout(Duration::from_secs(5), async {
             tokio::join!(
-                wait_for_reconnect(&credentials, 7, current, network),
+                wait_for_reconnect(&credentials, 7, current, network, RouteMonitor::new(None)),
+                server
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result
+                .unwrap()
+                .map_err(ConnectError::message)
+                .unwrap()
+                .user_id,
+            42
+        );
+    }
+
+    #[tokio::test]
+    async fn native_route_change_wakes_reconnect_without_a_window_event() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let credentials = Credentials {
+            url: format!("ws://{address}/login"),
+            authorization: HeaderValue::from_static("test:test"),
+        };
+        let (_login, current) = watch::channel(7);
+        let (_window, network) = watch::channel(());
+        let mut route = RouteMonitor::new(Some(address));
+        assert_eq!(route.source, Some(address.ip()));
+        // Simulate the outgoing address changing since the last poll.
+        route.source = Some("192.0.2.1".parse().unwrap());
+        route.poll.reset_immediately();
+        let server = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let auth = json!({
+                "type": "auth_ok",
+                "user_id": 42,
+                "username": "test",
+                "last_seen": 0,
+            });
+            socket
+                .send(Message::Text(auth.to_string().into()))
+                .await
+                .unwrap();
+            socket
+        };
+
+        // A route change makes the attempt run before the normal retry delay.
+        let (result, _socket) = time::timeout(Duration::from_millis(750), async {
+            tokio::join!(
+                wait_for_reconnect(&credentials, 7, current, network, route),
                 server
             )
         })
@@ -566,7 +698,7 @@ mod tests {
         };
         let (result, ()) = time::timeout(Duration::from_millis(500), async {
             tokio::join!(
-                wait_for_reconnect(&credentials, 7, current, network),
+                wait_for_reconnect(&credentials, 7, current, network, RouteMonitor::new(None)),
                 logout
             )
         })

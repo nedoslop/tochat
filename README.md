@@ -194,7 +194,7 @@ when the direct session expires.
 
 For the reconnect test, keep both clients signed in and restart the local
 server with its original database. The clients retry in the background,
-with delays increasing from 1 to 20 seconds. Wait for **Server reconnected.**
+with delays increasing from 1 to 8 seconds. Wait for **Server reconnected.**
 and confirm the open chat and its history are still visible. A live direct
 session remains the preferred route for new text. Older clients and
 connections without a ready direct session use WebSocket for new messages.
@@ -207,11 +207,14 @@ relay and remains unconfirmed. Updated receivers keep a single history row
 and preserve later edits when receiving a duplicate.
 
 To test a network change, leave a draft in the open chat, disconnect Wi-Fi,
-and reconnect through a mobile hotspot. The client should show **Server
-reconnected.** and keep the draft. Send a message to verify the new connection.
+and reconnect through a mobile hotspot. The client checks the outgoing route
+and WebSocket heartbeat to detect a stale connection. It should show
+**Server reconnected.** and keep the draft. Search for a new contact during
+the network switch and verify it resolves after the new connection opens.
 The settings menu also has a **Reconnect** action for the current account.
 
-While signed in, the client requests pending chats every 15 seconds. Leave
+While connected, the client checks for pending chats every 15 seconds and
+coalesces requests until the snapshot arrives. Leave
 the recipient in an open chat and send a first message from a new contact.
 Check that the **Pending** count updates without opening the list.
 To check blocking, block the peer while connected to the server. The local

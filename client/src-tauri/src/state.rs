@@ -67,6 +67,8 @@ impl Default for EncryptionMap {
     }
 }
 
+type LookupWaiters = HashMap<String, Vec<oneshot::Sender<Option<i64>>>>;
+
 pub struct WsSession {
     pub id: u64,
     pub tx: mpsc::UnboundedSender<ClientMsg>,
@@ -74,6 +76,8 @@ pub struct WsSession {
     pub local_ipv4: Option<Ipv4Addr>,
     pub stun_server: Option<SocketAddrV4>,
     pub lan_probe: Option<LanProbe>,
+    pub profile_lookups: LookupWaiters,
+    pub pending_requested: bool,
     pub reader: JoinHandle<()>,
     pub writer: JoinHandle<()>,
 }
@@ -135,8 +139,7 @@ pub struct AppState {
     pub login_id: watch::Sender<u64>,
     pub reconnect_request: watch::Sender<()>,
     pub login_lifecycle: Mutex<()>,
-    /// In-flight `resolve_user` lookups keyed by username.
-    pub pending_lookups: Mutex<HashMap<String, oneshot::Sender<Option<i64>>>>,
+    pub connection_id: watch::Sender<Option<u64>>,
 }
 
 impl AppState {
@@ -161,7 +164,7 @@ impl AppState {
             login_id: watch::channel(0).0,
             reconnect_request: watch::channel(()).0,
             login_lifecycle: Mutex::new(()),
-            pending_lookups: Mutex::new(HashMap::new()),
+            connection_id: watch::channel(None).0,
         }
     }
 

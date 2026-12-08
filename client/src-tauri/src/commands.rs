@@ -99,34 +99,68 @@ pub async fn resolve_user(
     username: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<i64, String> {
-    let db = state.active_db().await?;
-    if let Some(id) = db.peer_id_by_username(&username).await {
-        return Ok(id);
-    }
-    drop(db);
-    let (tx, rx) = oneshot::channel();
-    {
-        let mut lookups = state.pending_lookups.lock().await;
-        lookups.insert(username.clone(), tx);
-    }
-    let ws_tx = {
-        let ws = state.ws.lock().await;
-        ws.as_ref()
-            .map(|s| s.tx.clone())
-            .ok_or_else(|| "not connected".to_string())?
+    let mut login = state.login_id.subscribe();
+    let login_id = *login.borrow_and_update();
+    let lookup = async {
+        let db = state.active_db().await?;
+        if let Some(id) = db.peer_id_by_username(&username).await {
+            return Ok(id);
+        }
+        let mut connection = state.connection_id.subscribe();
+        let mut previous = None;
+        let mut attempts = 0;
+        while attempts < 2 {
+            let ready = *connection
+                .wait_for(|id| id.is_some() && *id != previous)
+                .await
+                .map_err(|_| "Server disconnected")?;
+            let reply = {
+                let mut ws = state.ws.lock().await;
+                if *state.login_id.borrow() != login_id {
+                    return Err("Search cancelled".into());
+                }
+                let Some(session) = ws.as_mut().filter(|session| Some(session.id) == ready) else {
+                    continue;
+                };
+                let (tx, rx) = oneshot::channel();
+                let waiters = session.profile_lookups.entry(username.clone()).or_default();
+                waiters.retain(|waiter| !waiter.is_closed());
+                if waiters.is_empty() {
+                    let _ = session.tx.send(ClientMsg::GetProfile {
+                        username: username.clone(),
+                    });
+                }
+                waiters.push(tx);
+                rx
+            };
+
+            attempts += 1;
+            match tokio::time::timeout(Duration::from_secs(6), reply).await {
+                Ok(Ok(Some(id))) => return Ok(id),
+                Ok(Ok(None)) => return Err(format!("user '{username}' does not exist")),
+                Ok(Err(_)) => {} // The connection dropped. Wait for its replacement.
+                Err(_) => {
+                    let mut ws = state.ws.lock().await;
+                    if let Some(session) = ws.as_mut().filter(|session| Some(session.id) == ready) {
+                        if let Some(waiters) = session.profile_lookups.get_mut(&username) {
+                            waiters.retain(|waiter| !waiter.is_closed());
+                            if waiters.is_empty() {
+                                session.profile_lookups.remove(&username);
+                            }
+                        }
+                        state.reconnect_request.send_replace(());
+                    }
+                }
+            }
+            previous = ready;
+        }
+        Err("The server did not answer the search. Try again after reconnecting.".into())
     };
-    ws_tx
-        .send(ClientMsg::GetProfile {
-            username: username.clone(),
-        })
-        .map_err(|_| "connection closed".to_string())?;
-    match tokio::time::timeout(Duration::from_secs(6), rx).await {
-        Ok(Ok(Some(id))) => Ok(id),
-        Ok(Ok(None)) => Err(format!("user '{username}' does not exist")),
-        Ok(Err(_)) => Err("lookup cancelled".into()),
-        Err(_) => {
-            state.pending_lookups.lock().await.remove(&username);
-            Err("lookup timed out".into())
+    tokio::select! {
+        biased;
+        _ = login.changed() => Err("Search cancelled".into()),
+        result = tokio::time::timeout(Duration::from_secs(25), lookup) => {
+            result.map_err(|_| "Server unavailable. Try again after reconnecting.")?
         }
     }
 }
@@ -886,14 +920,14 @@ pub async fn get_unread_counts(state: State<'_, Arc<AppState>>) -> Result<Vec<(i
 
 #[tauri::command]
 pub async fn list_pending(state: State<'_, Arc<AppState>>) -> Result<(), String> {
-    let tx = {
-        let ws = state.ws.lock().await;
-        match ws.as_ref() {
-            Some(s) => s.tx.clone(),
-            None => return Ok(()),
-        }
-    };
-    let _ = tx.send(ClientMsg::ListPending);
+    let mut ws = state.ws.lock().await;
+    if let Some(session) = ws.as_mut().filter(|session| !session.pending_requested) {
+        session
+            .tx
+            .send(ClientMsg::ListPending)
+            .map_err(|_| "Server disconnected")?;
+        session.pending_requested = true;
+    }
     Ok(())
 }
 
