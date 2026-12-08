@@ -83,6 +83,10 @@ The first recorded direct receipt can replace a queued relay label. The
 recorded route survives edits and restarts. Old history without recorded
 route information has no route label.
 
+A higher-priority route that is still setting up its text channel leaves
+lower-priority discovery available. If the LAN becomes ready later, new
+messages use it again.
+
 To test switching routes, open the same keyed chat on both updated clients
 on different networks. Wait for **Direct Internet** and send text. Move
 one device onto the other device's LAN and leave both chats open. Once
@@ -154,7 +158,9 @@ check logs `udp=probe_ack` instead.
 A successful encrypted check hands its UDP socket to a per-peer session.
 Run both clients from this revision and look for `session=established` in
 both terminals after the check. The session sends an encrypted heartbeat
-every 3 seconds and closes after 12 seconds without an authenticated reply.
+every 3 seconds. A new session has 12 seconds to confirm the encrypted text
+channel. Once ready, the session closes after 12 seconds without an
+authenticated heartbeat reply or when its text channel fails.
 
 Repeat the encrypted check on both devices to replace the session.
 Signing out, leaving the chat, blocking the peer, or changing the chat key

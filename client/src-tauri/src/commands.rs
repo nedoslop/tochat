@@ -421,11 +421,7 @@ async fn run_lan_discovery(
             .direct_sessions
             .has_session(peer, DirectRoute::Lan)
             .await;
-        let max_delay = if state
-            .direct_sessions
-            .has_route_at_least(peer, DirectRoute::Turn)
-            .await
-        {
+        let max_delay = if state.direct_sessions.has_ready_session(peer).await {
             Duration::from_secs(4)
         } else {
             Duration::from_secs(16)
@@ -465,17 +461,21 @@ async fn run_wan_discovery(
 ) {
     // Give LAN first chance, then a direct Internet probe. A single
     // initiator per route bounds retries while the other side listens.
-    let first_wait = if route == DirectRoute::Turn {
+    let quick_retry = Duration::from_secs(3);
+    let mut delay = if route == DirectRoute::Turn {
         let Some(state) = weak.upgrade() else { return };
         let ws = state.ws.lock().await;
         let Some(session) = ws.as_ref().filter(|session| session.turn.is_some()) else {
             return;
         };
-        Duration::from_secs(if session.stun_server.is_some() { 24 } else { 3 })
+        if session.stun_server.is_some() {
+            Duration::from_secs(24)
+        } else {
+            quick_retry
+        }
     } else {
-        Duration::from_secs(3)
+        quick_retry
     };
-    let mut delay = first_wait;
     loop {
         let offer = tokio::select! {
             offer = incoming.recv() => {
@@ -485,8 +485,8 @@ async fn run_wan_discovery(
             _ = tokio::time::sleep(delay), if local_id < peer => None,
         };
         let Some(state) = weak.upgrade() else { return };
-        if state.direct_sessions.has_route_at_least(peer, route).await {
-            delay = first_wait;
+        if !state.direct_sessions.can_probe(peer, route).await {
+            delay = quick_retry;
             continue;
         }
 
