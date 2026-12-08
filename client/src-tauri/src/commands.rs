@@ -479,6 +479,8 @@ impl From<DirectRoute> for DeliveryRoute {
         match route {
             DirectRoute::Lan => Self::Lan,
             DirectRoute::Internet => Self::Internet,
+            #[cfg(test)]
+            DirectRoute::Turn => Self::Turn,
         }
     }
 }
@@ -656,7 +658,10 @@ async fn send_saved_text(
         .get_message(peer, &message.id)
         .await
         .unwrap_or_else(|| message.clone());
-    let direct_delivery = if latest.delivery_route.is_some_and(DeliveryRoute::is_direct) {
+    let direct_delivery = if latest
+        .delivery_route
+        .is_some_and(DeliveryRoute::has_peer_receipt)
+    {
         DirectDelivery::Confirmed
     } else {
         // Preserve the message ID and timestamp across routes. A late copy or
@@ -685,7 +690,10 @@ async fn send_saved_text(
     };
 
     let message = db.get_message(peer, &message.id).await.unwrap_or(message);
-    let direct_delivery = if message.delivery_route.is_some_and(DeliveryRoute::is_direct) {
+    let direct_delivery = if message
+        .delivery_route
+        .is_some_and(DeliveryRoute::has_peer_receipt)
+    {
         DirectDelivery::Confirmed
     } else {
         direct_delivery

@@ -4,6 +4,7 @@ export const INITIAL_LIMIT = 50;
 const DELIVERY_ROUTE_LABELS = {
   lan: "Direct LAN",
   internet: "Direct Internet",
+  turn: "TURN relay",
   server: "Server",
 };
 
@@ -14,13 +15,13 @@ export function deliveryRouteLabel(route) {
 export function preserveDeliveryRoute(current, incoming) {
   const route = current?.delivery_route;
   if (!route) return incoming;
-  const direct = route === "lan" || route === "internet";
+  const peerConfirmed = route === "lan" || route === "internet" || route === "turn";
   // A receipt can update the cache while an older send or history snapshot is in flight.
-  if (!incoming.delivery_route || (direct && incoming.delivery_route === "server")) {
+  if (!incoming.delivery_route || (peerConfirmed && incoming.delivery_route === "server")) {
     return {
       ...incoming,
       delivery_route: route,
-      direct_pending: direct ? false : incoming.direct_pending,
+      direct_pending: peerConfirmed ? false : incoming.direct_pending,
     };
   }
   return incoming;

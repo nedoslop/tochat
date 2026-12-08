@@ -255,6 +255,101 @@ discovery, promotion from Internet P2P to LAN, fallback when the LAN session
 closes, delivery receipts, and message-route history. Use the two-device
 scenarios above to verify physical network changes and the desktop app.
 
+## Test encrypted text over TURN
+
+The standalone test opens two TURN allocations, checks that invalid credentials
+are rejected, and sends encrypted text and delivery receipts through coturn.
+It exchanges the allocated addresses within the test process and records
+**TURN relay** as the delivery route. Desktop chat negotiates its existing UDP
+and WebSocket routes during this stage.
+
+### Configure a separate coturn test listener
+
+On a Linux host with coturn installed, reserve UDP **3479** for client requests
+and **49300–49331** for relay endpoints. Use a public IPv4 address on the host
+or configure coturn's external address for a host behind NAT. The existing
+UDP 3478 STUN listener and ToChat service can run alongside this instance.
+If the host or provider filters ingress, permit UDP 3479 from the test
+clients and permit the relay port range from the test peers.
+
+As root, create a protected configuration and edit it:
+
+```sh
+install -d -o root -g turnserver -m 0710 /run/tochat-turn-test
+install -o root -g turnserver -m 0640 /dev/null /run/tochat-turn-test/turnserver.conf
+editor /run/tochat-turn-test/turnserver.conf
+```
+
+Replace both occurrences of `203.0.113.10` with the host's public IPv4.
+
+```ini
+listening-ip=203.0.113.10
+relay-ip=203.0.113.10
+listening-port=3479
+min-port=49300
+max-port=49331
+realm=tochat-turn-test
+use-auth-secret
+no-tcp
+no-tls
+no-dtls
+no-tcp-relay
+no-cli
+no-multicast-peers
+denied-peer-ip=10.0.0.0-10.255.255.255
+denied-peer-ip=172.16.0.0-172.31.255.255
+denied-peer-ip=192.168.0.0-192.168.255.255
+denied-peer-ip=169.254.0.0-169.254.255.255
+user-quota=4
+total-quota=8
+max-bps=65536
+log-file=stdout
+```
+
+On initial setup, append a random signing secret and start the listener for
+two hours:
+
+```sh
+{ printf '%s' 'static-auth-secret='; openssl rand -hex 32; } >> /run/tochat-turn-test/turnserver.conf
+systemd-run --collect --unit=tochat-turn-test \
+  --property=Type=notify --property=RuntimeMaxSec=2h \
+  --property=User=turnserver --property=Group=turnserver \
+  /usr/bin/turnserver -c /run/tochat-turn-test/turnserver.conf --pidfile=
+systemctl is-active tochat-turn-test
+```
+
+### Run the test from a client machine
+
+Generate a one-hour test credential on the server and store it in a temporary
+file on the client. Replace the SSH host with your test VPS.
+
+```sh
+turn_creds=$(mktemp)
+ssh root@203.0.113.10 'python3 -' > "$turn_creds" <<'PY'
+import base64
+import hmac
+from pathlib import Path
+import time
+
+config = Path("/run/tochat-turn-test/turnserver.conf")
+options = dict(line.split("=", 1) for line in config.read_text().splitlines() if "=" in line)
+username = f"{int(time.time()) + 3600}:tochat-smoke"
+password = base64.b64encode(
+    hmac.digest(options["static-auth-secret"].encode(), username.encode(), "sha1")
+).decode()
+print(f"{options['listening-ip']}:{options['listening-port']}", username, password, sep="\n")
+PY
+
+TOCHAT_TEST_TURN_CREDENTIALS="$turn_creds" \
+  cargo test --locked --manifest-path client/core-tests/Cargo.toml \
+  encrypted_text_over_coturn -- --ignored --nocapture
+```
+
+Both clients should log `text=ready route=turn` and
+`message=delivered transport=udp`. Inspect the listener with
+`journalctl -u tochat-turn-test` on the VPS. Stop it early with
+`systemctl stop tochat-turn-test` when the test window is over.
+
 ## Release preparation
 
 Remove the temporary P2P logs before packaging the release, including the

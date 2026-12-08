@@ -10,6 +10,7 @@ use tokio::sync::Mutex;
 pub enum DeliveryRoute {
     Lan,
     Internet,
+    Turn,
     Server,
 }
 
@@ -18,6 +19,7 @@ impl DeliveryRoute {
         match self {
             Self::Lan => "lan",
             Self::Internet => "internet",
+            Self::Turn => "turn",
             Self::Server => "server",
         }
     }
@@ -26,13 +28,14 @@ impl DeliveryRoute {
         match route {
             "lan" => Some(Self::Lan),
             "internet" => Some(Self::Internet),
+            "turn" => Some(Self::Turn),
             "server" => Some(Self::Server),
             _ => None,
         }
     }
 
-    pub fn is_direct(self) -> bool {
-        matches!(self, Self::Lan | Self::Internet)
+    pub fn has_peer_receipt(self) -> bool {
+        self != Self::Server
     }
 }
 

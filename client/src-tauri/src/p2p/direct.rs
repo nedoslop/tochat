@@ -56,8 +56,46 @@ fn set_ready(ready: &AtomicBool, value: bool, notify: &AvailabilityChanged) {
     }
 }
 
+pub(super) enum DatagramSocket {
+    Udp(UdpSocket),
+    #[cfg(test)]
+    Turn(super::turn::TurnSocket),
+}
+
+impl From<UdpSocket> for DatagramSocket {
+    fn from(socket: UdpSocket) -> Self {
+        Self::Udp(socket)
+    }
+}
+
+impl DatagramSocket {
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        match self {
+            Self::Udp(socket) => socket.local_addr(),
+            #[cfg(test)]
+            Self::Turn(socket) => Ok(socket.address()),
+        }
+    }
+
+    async fn send_to(&self, data: &[u8], peer: SocketAddr) -> std::io::Result<usize> {
+        match self {
+            Self::Udp(socket) => socket.send_to(data, peer).await,
+            #[cfg(test)]
+            Self::Turn(socket) => socket.send_to(data, peer).await,
+        }
+    }
+
+    async fn recv_from(&self, buffer: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        match self {
+            Self::Udp(socket) => socket.recv_from(buffer).await,
+            #[cfg(test)]
+            Self::Turn(socket) => socket.recv_from(buffer).await,
+        }
+    }
+}
+
 pub struct DirectTransport {
-    socket: UdpSocket,
+    socket: DatagramSocket,
     address: SocketAddr,
     attempt: Nonce,
     attempts: HashSet<Nonce>,
@@ -70,22 +108,31 @@ pub struct DirectTransport {
 pub enum DirectRoute {
     Lan,
     Internet,
+    #[cfg(test)]
+    Turn,
 }
 
-const ROUTE_PREFERENCE: [DirectRoute; 2] = [DirectRoute::Lan, DirectRoute::Internet];
+const ROUTE_PREFERENCE: &[DirectRoute] = &[
+    DirectRoute::Lan,
+    DirectRoute::Internet,
+    #[cfg(test)]
+    DirectRoute::Turn,
+];
 
 impl DirectRoute {
     fn as_str(self) -> &'static str {
         match self {
             Self::Lan => "lan",
             Self::Internet => "internet",
+            #[cfg(test)]
+            Self::Turn => "turn",
         }
     }
 }
 
 impl DirectTransport {
     pub(super) fn new(
-        socket: UdpSocket,
+        socket: impl Into<DatagramSocket>,
         address: SocketAddr,
         attempt: Nonce,
         routes: HashSet<(SocketAddr, Nonce)>,
@@ -98,7 +145,7 @@ impl DirectTransport {
             .filter_map(|(candidate, nonce)| (candidate == address).then_some(nonce))
             .collect();
         Self {
-            socket,
+            socket: socket.into(),
             address,
             attempt,
             attempts,
@@ -449,7 +496,8 @@ impl DirectSessions {
     pub async fn message_senders(&self, peer: i64) -> Vec<(DirectRoute, DirectSender)> {
         let sessions = self.sessions.lock().await;
         ROUTE_PREFERENCE
-            .into_iter()
+            .iter()
+            .copied()
             .filter_map(|route| {
                 sessions
                     .get(&(peer, route))
@@ -472,7 +520,7 @@ impl DirectSessions {
         let sessions = self.sessions.lock().await;
         let mut routes = HashMap::new();
         // Insert lower-priority routes first so LAN overrides Internet.
-        for route in ROUTE_PREFERENCE.into_iter().rev() {
+        for &route in ROUTE_PREFERENCE.iter().rev() {
             for (&(peer, candidate), session) in &*sessions {
                 if route == candidate && session.ready.load(Ordering::Relaxed) {
                     routes.insert(peer, route);

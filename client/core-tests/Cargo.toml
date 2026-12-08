@@ -23,3 +23,8 @@ hkdf = "0.12"
 sha2 = "0.10"
 kcp = { version = "0.6.0", default-features = false }
 if-addrs = "0.16.0"
+
+[dev-dependencies]
+async-trait = "0.1"
+turn = "0.17.3"
+webrtc-util = { version = "0.17.1", default-features = false, features = ["conn"] }

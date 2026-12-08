@@ -214,7 +214,7 @@ export function updateChatHeader() {
       statusEl.classList.remove("online", "away", "busy");
     } else if (state.directPeers.has(state.currentPeer)) {
       const route = state.directPeers.get(state.currentPeer);
-      const label = route === "internet" ? "Direct Internet" : "Direct LAN";
+      const label = deliveryRouteLabel(route);
       statusEl.textContent = state.serverConnected ? label : `${label} · server disconnected`;
       statusEl.classList.remove("away", "busy");
       statusEl.classList.add("online");

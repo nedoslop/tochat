@@ -8,6 +8,9 @@ mod secure;
 mod stun;
 #[path = "p2p/text.rs"]
 mod text;
+#[cfg(test)]
+#[path = "p2p/turn.rs"]
+mod turn;
 
 use std::collections::HashSet;
 use std::io::ErrorKind;

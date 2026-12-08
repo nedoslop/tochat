@@ -3,6 +3,8 @@
 
 
 
+[ ] TURN: negotiate relay addresses for keyed chats, and select TURN after direct LAN and Internet paths. Check the fallback on macOS and Windows with direct UDP blocked.
+
 (Implemented)
  [x] P2P text: preserve the per-message delivery route and show queued relay status separately from confirmed direct delivery.
  [x] P2P text: prefer LAN, negotiate an Internet route for an open keyed chat, and fall back to WebSocket relay.
