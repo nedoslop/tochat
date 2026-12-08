@@ -1,7 +1,12 @@
+#[path = "p2p/direct.rs"]
 mod direct;
+#[path = "p2p/discovery.rs"]
 pub mod discovery;
+#[path = "p2p/secure.rs"]
 mod secure;
+#[path = "p2p/stun.rs"]
 mod stun;
+#[path = "p2p/text.rs"]
 mod text;
 
 use std::collections::HashSet;

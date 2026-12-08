@@ -240,6 +240,21 @@ To check blocking, block the peer while connected to the server. The local
 direct session closes and WebSocket traffic is subject to the server's block
 rules. Unblocking allows a fresh direct connection check.
 
+## Client transport tests
+
+Run the tests for the client database, encryption, and UDP transport from
+the repository root:
+
+```sh
+cargo test --locked --manifest-path client/core-tests/Cargo.toml
+```
+
+This standalone suite runs the same Rust modules as the desktop client.
+CI runs it on macOS and Windows. It covers authenticated UDP
+discovery, promotion from Internet P2P to LAN, fallback when the LAN session
+closes, delivery receipts, and message-route history. Use the two-device
+scenarios above to verify physical network changes and the desktop app.
+
 ## Release preparation
 
 Remove the temporary P2P logs before packaging the release, including the

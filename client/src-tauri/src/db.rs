@@ -859,16 +859,22 @@ mod tests {
         // while the peer was offline; their older messages must still sync).
         assert_eq!(db.max_incoming_edit_ts(3).await, 200);
 
-        // Nothing changed since the cursor -> empty, instantly.
+        // The cursor is incoming-only, but history requests return changes
+        // in either direction. A second device can recover its own sends.
+        let changed = db.get_messages_since(3, 200, None, Some(50)).await;
+        assert_eq!(
+            changed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["c"]
+        );
         assert!(db
-            .get_messages_since(3, 200, None, Some(50))
+            .get_messages_since(3, 900, None, Some(50))
             .await
             .is_empty());
 
         // An edit of an old message resurfaces it (edit_ts advances).
         db.upsert_message(3, "a", "in", 100, 950, "text", "a!", true, false)
             .await;
-        let changed = db.get_messages_since(3, 200, None, Some(50)).await;
+        let changed = db.get_messages_since(3, 900, None, Some(50)).await;
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].id, "a");
         assert_eq!(changed[0].payload, "a!");

@@ -37,6 +37,23 @@ jobs:
         working-directory: client/src-tauri
         run: cargo check
 
+  client-core-tests:
+    name: Client Core Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client/core-tests
+      - name: Run client core tests
+        working-directory: client/core-tests
+        run: cargo test --locked
+
   integration-tests:
     name: Integration Tests (pytest)
     runs-on: windows-latest
