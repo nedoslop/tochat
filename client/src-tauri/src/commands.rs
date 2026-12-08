@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -10,7 +10,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::crypto::{decode_psk, validate_secret, EncryptionConfig, EncryptionMethod};
 use crate::db::{Database, LocalMsg};
 use crate::p2p::{
-    check_connection, DirectMessage, DirectRoute, DirectSender, LanProbe, SecureLanProbe, TextFrame,
+    check_connection, DirectMessage, DirectRoute, DirectSender, LanProbe, PeerSignal,
+    SecureLanProbe, TextFrame,
 };
 use crate::protocol::{ClientMsg, MessageKind, P2pSignal, UserStatus};
 use crate::state::{read_theme, theme_path, user_db_path, AppState};
@@ -191,6 +192,25 @@ pub async fn check_lan_connection(
     internet: Option<bool>,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
+    run_transport_probe(
+        state.inner(),
+        peer,
+        secure.unwrap_or(false),
+        internet.unwrap_or(false),
+        false,
+        None,
+    )
+    .await
+}
+
+async fn run_transport_probe(
+    state: &Arc<AppState>,
+    peer: i64,
+    secure: bool,
+    internet: bool,
+    automatic: bool,
+    offer: Option<PeerSignal>,
+) -> Result<(), String> {
     let local_id = state
         .me
         .read()
@@ -201,18 +221,15 @@ pub async fn check_lan_connection(
     if peer <= 0 || local_id <= 0 || local_id == peer {
         return Err("Select a chat with another user".into());
     }
-    let internet = internet.unwrap_or(false);
     let encryption = state.encryption.read().await;
-    let protection = if internet || secure.unwrap_or(false) {
+    let protection = if internet || secure {
         let config = encryption.get_config(peer);
         let key = config
             .secret
             .as_deref()
             .filter(|_| config.method == EncryptionMethod::PreSharedKey)
             .and_then(decode_psk)
-            .ok_or_else(|| {
-                "Set the same pre-shared key in this chat on both devices".to_string()
-            })?;
+            .ok_or("Set the same pre-shared key in this chat on both devices")?;
         Some(SecureLanProbe::new(&key, local_id, peer))
     } else {
         None
@@ -221,6 +238,9 @@ pub async fn check_lan_connection(
     let (ip, stun_server, outbound, registration, incoming) = {
         let mut ws = state.ws.lock().await;
         let session = ws.as_mut().ok_or_else(|| "Not connected".to_string())?;
+        if automatic && !state.lan_discovery.lock().await.is_current_task() {
+            return Err("P2P check was cancelled".into());
+        }
         if !session.p2p_ready {
             return Err("P2P is not available on this connection".into());
         }
@@ -253,12 +273,19 @@ pub async fn check_lan_connection(
         }
         let (signals, incoming) = mpsc::channel(8);
         let registration = signals.downgrade();
-        session.lan_probe = Some(LanProbe { peer, signals });
+        if let Some(offer) = offer {
+            let _ = signals.try_send(offer);
+        }
+        session.lan_probe = Some(LanProbe {
+            peer,
+            internet,
+            signals,
+        });
         (ip, stun_server, session.tx.clone(), registration, incoming)
     };
-    drop(encryption);
 
-    let transport = check_connection(ip, peer, protection, stun_server, outbound, incoming).await?;
+    drop(encryption);
+    let result = check_connection(ip, peer, protection, stun_server, outbound, incoming).await;
     let mut ws = state.ws.lock().await;
     // A close or a newer check can invalidate this attempt before handoff.
     let Some(session) = ws.as_mut().filter(|session| {
@@ -271,17 +298,29 @@ pub async fn check_lan_connection(
         return Err("P2P check was cancelled".into());
     };
     session.lan_probe = None;
-    if let Some(transport) = transport {
+    if let Some(transport) = result? {
+        // Serialize the automatic handoff with chat changes and peer blocking.
+        let discovery = if automatic {
+            let discovery = state.lan_discovery.lock().await;
+            if !discovery.is_current_task() {
+                return Err("P2P check was cancelled".into());
+            }
+            Some(discovery)
+        } else {
+            None
+        };
         let db = state.active_db().await?;
         let login_id = *state.login_id.borrow();
-        state
-            .direct_sessions
-            .start(
-                peer,
-                transport,
-                direct_frame_handler(state.inner(), db, login_id, peer),
-            )
-            .await;
+        let handler = direct_frame_handler(state, db, login_id, peer);
+        if automatic {
+            state
+                .direct_sessions
+                .start_if_absent(peer, transport, handler)
+                .await;
+        } else {
+            state.direct_sessions.start(peer, transport, handler).await;
+        }
+        drop(discovery);
     }
     Ok(())
 }
@@ -333,45 +372,108 @@ pub async fn set_auto_lan_peer(
 
     let db = state.active_db().await?;
     let weak = Arc::downgrade(state.inner());
+    let (offers, incoming) = mpsc::channel(4);
     let task = tokio::spawn(async move {
-        let mut delay = Duration::from_secs(1);
-        let max_delay = Duration::from_secs(30);
-        loop {
-            let Some(state) = weak.upgrade() else { return };
-            let connected = state.direct_sessions.has_session(peer).await;
-            drop(state);
-            if connected {
-                delay = Duration::from_secs(1);
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                continue;
-            }
-
-            if let Some(transport) = crate::p2p::discovery::discover(&key, local_id, peer).await {
-                let Some(state) = weak.upgrade() else { return };
-                let current = state.lan_discovery.lock().await;
-                if !current
-                    .task
-                    .as_ref()
-                    .is_some_and(|(_, task)| task.id() == tokio::task::id())
-                {
-                    return;
-                }
-                state
-                    .direct_sessions
-                    .start_if_absent(
-                        peer,
-                        transport,
-                        direct_frame_handler(&state, db.clone(), session_id, peer),
-                    )
-                    .await;
-                continue;
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(max_delay);
-        }
+        tokio::join!(
+            run_lan_discovery(&weak, &db, &key, session_id, local_id, peer),
+            run_internet_discovery(&weak, local_id, peer, incoming),
+        );
     });
     discovery.task = Some((peer, task));
+    discovery.internet_offers = Some(offers);
     Ok(())
+}
+
+async fn run_lan_discovery(
+    weak: &Weak<AppState>,
+    db: &Arc<Database>,
+    key: &[u8; 32],
+    session_id: u64,
+    local_id: i64,
+    peer: i64,
+) {
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let Some(state) = weak.upgrade() else { return };
+        let connected = state
+            .direct_sessions
+            .has_session(peer, DirectRoute::Lan)
+            .await;
+        let max_delay = if state
+            .direct_sessions
+            .has_session(peer, DirectRoute::Internet)
+            .await
+        {
+            Duration::from_secs(4)
+        } else {
+            Duration::from_secs(16)
+        };
+        drop(state);
+        if connected {
+            delay = Duration::from_secs(1);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            continue;
+        }
+
+        if let Some(transport) = crate::p2p::discovery::discover(key, local_id, peer).await {
+            let Some(state) = weak.upgrade() else { return };
+            let current = state.lan_discovery.lock().await;
+            if !current.is_current_task() {
+                return;
+            }
+            state
+                .direct_sessions
+                .start_if_absent(
+                    peer,
+                    transport,
+                    direct_frame_handler(&state, db.clone(), session_id, peer),
+                )
+                .await;
+            continue;
+        }
+        tokio::time::sleep(delay.min(max_delay)).await;
+        delay = (delay * 2).min(max_delay);
+    }
+}
+
+async fn run_internet_discovery(
+    weak: &Weak<AppState>,
+    local_id: i64,
+    peer: i64,
+    mut incoming: mpsc::Receiver<PeerSignal>,
+) {
+    // Let LAN discovery run first. A single initiator keeps retries bounded.
+    let first_wait = Duration::from_secs(3);
+    let mut delay = first_wait;
+    loop {
+        let offer = tokio::select! {
+            offer = incoming.recv() => {
+                let Some(offer) = offer else { return };
+                Some(offer)
+            }
+            _ = tokio::time::sleep(delay), if local_id < peer => None,
+        };
+        let Some(state) = weak.upgrade() else { return };
+        if state
+            .direct_sessions
+            .has_session(peer, DirectRoute::Lan)
+            .await
+            || state
+                .direct_sessions
+                .has_session(peer, DirectRoute::Internet)
+                .await
+        {
+            delay = first_wait;
+            continue;
+        }
+
+        let _ = run_transport_probe(&state, peer, true, true, true, offer).await;
+        delay = (delay * 2).min(Duration::from_secs(30));
+        // Offers collected during a probe refer to sockets from before that probe.
+        for _ in 0..incoming.len() {
+            let _ = incoming.try_recv();
+        }
+    }
 }
 
 fn direct_frame_handler(
@@ -458,7 +560,8 @@ pub async fn send_message(
 ) -> Result<TextSendResult, String> {
     if to > 0 && DirectMessage::supports(&text) {
         let lifecycle = state.login_lifecycle.lock().await;
-        if let Some(sender) = state.direct_sessions.message_sender(to).await {
+        let senders = state.direct_sessions.message_senders(to).await;
+        if !senders.is_empty() {
             let login_id = *state.login_id.borrow();
             let db = state.active_db().await?;
             let mut message = LocalMsg::new_text(random_id(), now_ms(), "out", text);
@@ -467,13 +570,14 @@ pub async fn send_message(
                 return Err("Message ID conflicts with existing history".into());
             }
             drop(lifecycle);
-            return send_saved_text(&state, &db, login_id, to, message, Some(sender), false).await;
+            return send_saved_text(&state, &db, login_id, to, message, senders, false).await;
         }
     }
     let message = send_media(to, "text".into(), text, state).await?;
     Ok(TextSendResult {
         message,
-        direct_delivery: None,
+        direct_delivery: (to > 0).then_some(DirectDelivery::Relayed),
+        direct_route: None,
     })
 }
 
@@ -498,9 +602,9 @@ pub async fn retry_text_message(
                 && DirectMessage::supports(&message.payload)
         })
         .ok_or("This message has no pending direct delivery")?;
-    let sender = state.direct_sessions.message_sender(peer).await;
+    let senders = state.direct_sessions.message_senders(peer).await;
     drop(lifecycle);
-    send_saved_text(&state, &db, login_id, peer, message, sender, true).await
+    send_saved_text(&state, &db, login_id, peer, message, senders, true).await
 }
 
 async fn send_saved_text(
@@ -509,72 +613,89 @@ async fn send_saved_text(
     login_id: u64,
     peer: i64,
     message: LocalMsg,
-    sender: Option<DirectSender>,
+    senders: Vec<(DirectRoute, DirectSender)>,
     retry: bool,
 ) -> Result<TextSendResult, String> {
-    let receipt = match sender {
-        Some(sender) => {
-            sender
-                .queue_message(DirectMessage {
-                    id: message.id.clone(),
-                    ts: message.ts,
-                    text: message.payload.clone(),
-                })
-                .await
+    let mut attempted = false;
+    let mut confirmed_route = None;
+    for (route, sender) in senders {
+        let wire = DirectMessage {
+            id: message.id.clone(),
+            ts: message.ts,
+            text: message.payload.clone(),
+        };
+        let Some(receipt) = sender.queue_message(wire).await else {
+            continue;
+        };
+        attempted = true;
+        if matches!(
+            tokio::time::timeout(Duration::from_secs(6), receipt).await,
+            Ok(Ok(()))
+        ) {
+            confirmed_route = Some(route);
+            break;
         }
-        None => None,
-    };
-    let direct_delivery = if let Some(receipt) = receipt {
-        // A timeout is ambiguous. Keep the original ID and let the user
-        // choose whether to retry rather than sending another copy here.
-        Some(
-            if matches!(
-                tokio::time::timeout(Duration::from_secs(8), receipt).await,
-                Ok(Ok(()))
-            ) {
-                DirectDelivery::Confirmed
-            } else {
-                DirectDelivery::Unconfirmed
-            },
-        )
+    }
+
+    let latest = db
+        .get_message(peer, &message.id)
+        .await
+        .unwrap_or_else(|| message.clone());
+    let direct_delivery = if confirmed_route.is_some() || !latest.direct_pending {
+        DirectDelivery::Confirmed
     } else {
+        // Preserve the message ID and timestamp across routes. A late copy or
+        // receipt can race this fallback, so the receiver deduplicates by ID.
         let _lifecycle = state.login_lifecycle.lock().await;
         let relayed = if *state.login_id.borrow() != login_id {
             Err("Login changed while sending the message".into())
         } else {
-            send_outgoing(
-                state,
-                peer,
-                &message.id,
-                message.ts,
-                message.edit_ts,
-                MessageKind::Text,
-                &message.payload,
-                false,
-            )
-            .await
+            relay_saved_text(state, peer, &message).await
         };
-        if let Err(error) = relayed {
-            if !retry {
-                db.discard_unsent_text(peer, &message).await;
+        match relayed {
+            Ok(()) => {
+                if !attempted && !retry {
+                    db.clear_direct_pending(peer, &message.id)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                DirectDelivery::Relayed
             }
-            return Err(error);
-        }
-        if retry {
-            // The server can relay this ID to old clients but has no delivery receipt.
-            Some(DirectDelivery::Relayed)
-        } else {
-            db.clear_direct_pending(peer, &message.id)
-                .await
-                .map_err(|error| error.to_string())?;
-            None
+            Err(_) if attempted => DirectDelivery::Unconfirmed,
+            Err(error) => {
+                if !retry {
+                    db.discard_unsent_text(peer, &message).await;
+                }
+                return Err(error);
+            }
         }
     };
+
     let message = db.get_message(peer, &message.id).await.unwrap_or(message);
     Ok(TextSendResult {
         message,
-        direct_delivery,
+        direct_delivery: Some(direct_delivery),
+        direct_route: confirmed_route,
     })
+}
+
+async fn relay_saved_text(state: &AppState, peer: i64, message: &LocalMsg) -> Result<(), String> {
+    let tx = server_sender(state).await?;
+    let payload = state
+        .encryption
+        .read()
+        .await
+        .cipher(peer)
+        .and_then(|cipher| cipher.encrypt(&message.payload))
+        .ok_or("Set a valid encryption key before relaying this message")?;
+    tx.send(ClientMsg::Send {
+        to: peer,
+        id: message.id.clone(),
+        ts: message.ts,
+        kind: MessageKind::Text,
+        payload,
+    })
+    .map_err(|_| "connection closed".into())
 }
 
 #[derive(Serialize)]
@@ -583,6 +704,8 @@ pub struct TextSendResult {
     message: LocalMsg,
     #[serde(skip_serializing_if = "Option::is_none")]
     direct_delivery: Option<DirectDelivery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    direct_route: Option<DirectRoute>,
 }
 
 #[derive(Serialize)]

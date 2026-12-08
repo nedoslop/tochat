@@ -260,7 +260,9 @@ let sendingText = false;
 
 function showDirectDelivery(msg) {
   if (msg.direct_delivery === "confirmed") {
-    toast("Delivered directly.");
+    const route = msg.direct_route === "lan" ? "Direct LAN" :
+      msg.direct_route === "internet" ? "Direct Internet" : null;
+    toast(route ? `Delivered via ${route}.` : "Delivered directly.");
   } else if (msg.direct_delivery === "unconfirmed") {
     toast("Direct delivery could not be confirmed.");
   } else if (msg.direct_delivery === "relayed") {

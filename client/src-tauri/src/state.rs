@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use crate::audio::AudioManager;
 use crate::crypto::{build_cipher, Cipher, EncryptionConfig, EncryptionMethod};
 use crate::db::Database;
-use crate::p2p::{DirectSessions, LanProbe};
+use crate::p2p::{DirectSessions, LanProbe, PeerSignal};
 use crate::protocol::{ClientMsg, UserStatus};
 
 /// Per-peer encryption: config + cached cipher.
@@ -99,14 +99,22 @@ pub struct LanDiscovery {
     pub session_id: u64,
     pub revision: u64,
     pub task: Option<(i64, JoinHandle<()>)>,
+    pub internet_offers: Option<mpsc::Sender<PeerSignal>>,
     pub blocked: HashSet<i64>,
 }
 
 impl LanDiscovery {
+    pub fn is_current_task(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|(_, task)| task.id() == tokio::task::id())
+    }
+
     pub fn cancel(&mut self, matches: impl Fn(i64) -> bool) {
         if self.task.as_ref().is_some_and(|(peer, _)| matches(*peer)) {
             if let Some((_, task)) = self.task.take() {
                 task.abort();
+                self.internet_offers = None;
             }
         }
     }

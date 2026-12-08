@@ -65,12 +65,14 @@ pub struct DirectTransport {
     route: DirectRoute,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectRoute {
     Lan,
     Internet,
 }
+
+const ROUTE_PREFERENCE: [DirectRoute; 2] = [DirectRoute::Lan, DirectRoute::Internet];
 
 impl DirectRoute {
     fn as_str(self) -> &'static str {
@@ -291,7 +293,7 @@ impl DirectTransport {
 }
 
 pub struct DirectSessions {
-    sessions: Arc<Mutex<HashMap<i64, Session>>>,
+    sessions: Arc<Mutex<HashMap<(i64, DirectRoute), Session>>>,
     availability_changed: Arc<AvailabilityChanged>,
 }
 
@@ -306,7 +308,6 @@ struct Session {
     task: JoinHandle<()>,
     outgoing: DirectSender,
     ready: Arc<AtomicBool>,
-    route: DirectRoute,
 }
 
 impl Drop for Session {
@@ -357,8 +358,8 @@ impl DirectSessions {
         }
     }
 
-    pub async fn has_session(&self, peer: i64) -> bool {
-        self.sessions.lock().await.contains_key(&peer)
+    pub async fn has_session(&self, peer: i64, route: DirectRoute) -> bool {
+        self.sessions.lock().await.contains_key(&(peer, route))
     }
 
     pub async fn start<F>(
@@ -393,7 +394,9 @@ impl DirectSessions {
         F: Future<Output = bool> + Send,
     {
         let mut sessions = self.sessions.lock().await;
-        if !replace && sessions.contains_key(&peer) {
+        let route = transport.route;
+        let key = (peer, route);
+        if !replace && sessions.contains_key(&key) {
             return;
         }
         let registry = Arc::downgrade(&self.sessions);
@@ -401,7 +404,6 @@ impl DirectSessions {
         let ready = Arc::new(AtomicBool::new(false));
         let task_ready = ready.clone();
         let availability_changed = self.availability_changed.clone();
-        let route = transport.route;
         eprintln!("[p2p direct] peer={peer} session=connecting");
         let task = tokio::spawn(async move {
             let reason = transport
@@ -416,22 +418,21 @@ impl DirectSessions {
             if let Some(registry) = registry.upgrade() {
                 let mut sessions = registry.lock().await;
                 if sessions
-                    .get(&peer)
+                    .get(&key)
                     .is_some_and(|session| session.task.id() == task::id())
                 {
-                    sessions.remove(&peer);
+                    sessions.remove(&key);
                     set_ready(&task_ready, false, &*availability_changed);
                     eprintln!("[p2p direct] peer={peer} session=closed reason={reason}");
                 }
             }
         });
         if let Some(old) = sessions.insert(
-            peer,
+            key,
             Session {
                 task,
                 outgoing: DirectSender(outgoing),
                 ready,
-                route,
             },
         ) {
             eprintln!("[p2p direct] peer={peer} session=replaced");
@@ -441,27 +442,40 @@ impl DirectSessions {
         }
     }
 
-    pub async fn message_sender(&self, peer: i64) -> Option<DirectSender> {
-        self.sessions
-            .lock()
+    pub async fn message_senders(&self, peer: i64) -> Vec<(DirectRoute, DirectSender)> {
+        let sessions = self.sessions.lock().await;
+        ROUTE_PREFERENCE
+            .into_iter()
+            .filter_map(|route| {
+                sessions
+                    .get(&(peer, route))
+                    .filter(|session| session.ready.load(Ordering::Relaxed))
+                    .map(|session| (route, session.outgoing.clone()))
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    async fn message_sender(&self, peer: i64) -> Option<DirectSender> {
+        self.message_senders(peer)
             .await
-            .get(&peer)
-            .filter(|session| session.ready.load(Ordering::Relaxed))
-            .map(|session| session.outgoing.clone())
+            .into_iter()
+            .next()
+            .map(|(_, sender)| sender)
     }
 
     pub async fn ready_peers(&self) -> Vec<(i64, DirectRoute)> {
-        self.sessions
-            .lock()
-            .await
-            .iter()
-            .filter_map(|(&peer, session)| {
-                session
-                    .ready
-                    .load(Ordering::Relaxed)
-                    .then_some((peer, session.route))
-            })
-            .collect()
+        let sessions = self.sessions.lock().await;
+        let mut routes = HashMap::new();
+        // Insert lower-priority routes first so LAN overrides Internet.
+        for route in ROUTE_PREFERENCE.into_iter().rev() {
+            for (&(peer, candidate), session) in &*sessions {
+                if route == candidate && session.ready.load(Ordering::Relaxed) {
+                    routes.insert(peer, route);
+                }
+            }
+        }
+        routes.into_iter().collect()
     }
 
     pub async fn send_test_text(&self, peer: i64, text: String) -> Result<(), String> {
@@ -471,12 +485,12 @@ impl DirectSessions {
             ));
         }
         let outgoing = self
-            .sessions
-            .lock()
+            .message_senders(peer)
             .await
-            .get(&peer)
-            .map(|session| session.outgoing.clone())
-            .ok_or("Run the encrypted connection check on both devices first")?;
+            .into_iter()
+            .next()
+            .map(|(_, sender)| sender)
+            .ok_or("Direct text is not ready on both devices")?;
         outgoing
             .submit(TextFrame::Test { text }, None)
             .await
@@ -485,7 +499,7 @@ impl DirectSessions {
 
     pub async fn close_matching(&self, matches: impl Fn(i64) -> bool) {
         let mut removed_ready = false;
-        self.sessions.lock().await.retain(|&peer, session| {
+        self.sessions.lock().await.retain(|&(peer, _), session| {
             if !matches(peer) {
                 return true;
             }
@@ -709,6 +723,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn live_internet_session_upgrades_to_lan_without_interrupting_delivery() {
+        let alice = DirectSessions::default();
+        let bob = DirectSessions::default();
+        let (received, mut incoming) = mpsc::unbounded_channel();
+        let start_routes = |alice_route, bob_route, route| {
+            let tx = received.clone();
+            let alice = &alice;
+            let bob = &bob;
+            async move {
+                tokio::join!(
+                    alice.start_if_absent(20, alice_route, |_| future::ready(true)),
+                    bob.start_if_absent(10, bob_route, move |frame| {
+                        if let TextFrame::Message(message) = frame {
+                            let _ = tx.send((route, message.id));
+                        }
+                        future::ready(true)
+                    }),
+                );
+            }
+        };
+        let send = |expected| {
+            let alice = &alice;
+            async move {
+                let (route, sender) = loop {
+                    if let Some((route, sender)) =
+                        alice.message_senders(20).await.into_iter().next()
+                    {
+                        if route == expected {
+                            break (route, sender);
+                        }
+                    }
+                    time::sleep(Duration::from_millis(25)).await;
+                };
+                assert_eq!(alice.ready_peers().await, vec![(20, route)]);
+                let id = random_id();
+                sender
+                    .queue_message(DirectMessage {
+                        id: id.clone(),
+                        ts: 1,
+                        text: "route test".into(),
+                    })
+                    .await
+                    .unwrap()
+                    .await
+                    .unwrap();
+                id
+            }
+        };
+
+        time::timeout(Duration::from_secs(12), async {
+            let (left, right) = transport_pair(DirectRoute::Internet).await;
+            start_routes(left, right, DirectRoute::Internet).await;
+            let id = send(DirectRoute::Internet).await;
+            assert_eq!(incoming.recv().await, Some((DirectRoute::Internet, id)));
+
+            // Start the local route on one side only. Internet stays usable
+            // until the peer completes the LAN handshake and text channel.
+            let (left, right) = transport_pair(DirectRoute::Lan).await;
+            alice
+                .start_if_absent(20, left, |_| future::ready(true))
+                .await;
+            let id = send(DirectRoute::Internet).await;
+            assert_eq!(incoming.recv().await, Some((DirectRoute::Internet, id)));
+            let tx = received.clone();
+            bob.start_if_absent(10, right, move |frame| {
+                if let TextFrame::Message(message) = frame {
+                    let _ = tx.send((DirectRoute::Lan, message.id));
+                }
+                future::ready(true)
+            })
+            .await;
+            let id = send(DirectRoute::Lan).await;
+            assert_eq!(incoming.recv().await, Some((DirectRoute::Lan, id)));
+
+            alice.sessions.lock().await.remove(&(20, DirectRoute::Lan));
+            let id = send(DirectRoute::Internet).await;
+            assert_eq!(incoming.recv().await, Some((DirectRoute::Internet, id)));
+
+            alice.close_matching(|peer| peer == 20).await;
+            assert!(alice.message_senders(20).await.is_empty());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn simultaneous_sessions_stay_alive_and_release_their_sockets() {
         let alice = DirectSessions::default();
         let bob = DirectSessions::default();
@@ -718,7 +818,9 @@ mod tests {
             alice.start(20, first_alice, |_| future::ready(false)),
             bob.start(10, first_bob, |_| future::ready(false))
         );
-        let old_task = alice.sessions.lock().await[&20].task.abort_handle();
+        let old_task = alice.sessions.lock().await[&(20, DirectRoute::Lan)]
+            .task
+            .abort_handle();
 
         let (second_alice, second_bob) = transport_pair(DirectRoute::Lan).await;
         let second_address = second_alice.socket.local_addr().unwrap();
@@ -742,7 +844,9 @@ mod tests {
         assert_eq!(bob.sessions.lock().await.len(), 1);
         assert!(alice.message_sender(20).await.is_some());
 
-        let current_task = alice.sessions.lock().await[&20].task.abort_handle();
+        let current_task = alice.sessions.lock().await[&(20, DirectRoute::Lan)]
+            .task
+            .abort_handle();
         alice.close_matching(|peer| peer == 20).await;
         time::timeout(Duration::from_secs(2), async {
             while !current_task.is_finished() {

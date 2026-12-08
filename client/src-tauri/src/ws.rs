@@ -54,12 +54,22 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64
             else {
                 return;
             };
-            if let Some(probe) = session
-                .lan_probe
-                .as_ref()
-                .filter(|probe| probe.peer == from)
-            {
+            if let Some(probe) = session.lan_probe.as_ref().filter(|probe| {
+                probe.peer == from
+                    && probe.internet == signal.stun_candidate.is_some()
+                    && !probe.signals.is_closed()
+            }) {
                 let _ = probe.signals.try_send((from_session, signal.clone()));
+            } else if signal.secure == Some(true)
+                && signal.stun_candidate.is_some()
+                && signal.reply_to.is_none()
+            {
+                let active = state.lan_discovery.lock().await;
+                if active.task.as_ref().is_some_and(|(peer, _)| *peer == from) {
+                    if let Some(offers) = &active.internet_offers {
+                        let _ = offers.try_send((from_session, signal.clone()));
+                    }
+                }
             }
             drop(ws);
             let _ = state.app.emit(

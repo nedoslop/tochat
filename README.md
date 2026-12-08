@@ -58,7 +58,7 @@ Set **Server URL** on both clients to the server's LAN address, for example
 Sign in on two updated clients on the same local network. Set the same
 **Pre-shared key** for the chat and open it on both devices. Wait for
 **Direct LAN** in the chat header and send text in both directions. Each
-sender should see **Delivered directly.**
+sender should see **Delivered via Direct LAN.**
 
 Discovery uses UDP port 39091 on active private IPv4 networks. Keep the two
 clients on a network that permits peer traffic and allow inbound UDP 39091
@@ -69,6 +69,21 @@ For an offline check, prepare the chat key and restart the two clients.
 Sign in, leave both clients in Notes, and stop the test server. Open the
 keyed chat on both devices, wait for **Direct LAN · server disconnected**,
 and send new text in both directions.
+
+## Route priority
+
+For new chat text up to 8 KiB, the client tries a ready LAN session, a ready
+direct Internet session, and then the ToChat WebSocket relay. Each attempt
+uses the same message ID. A direct receipt confirms delivery. WebSocket
+relay confirms that the message was queued for the server.
+
+To test switching routes, open the same keyed chat on both updated clients
+on different networks. Wait for **Direct Internet** and send text. Move
+one device onto the other device's LAN and leave both chats open. Once
+**Direct LAN** appears, send another message and check **Delivered via
+Direct LAN.** Move back to separate networks and check that chat text can
+use the Internet route again. The chat continues using the server relay
+while neither direct route is ready.
 
 ## Different networks with STUN
 
@@ -88,15 +103,15 @@ cargo run --locked --manifest-path server/Cargo.toml -- --host 0.0.0.0 --port 80
 Set **Server URL** on both clients to the address of **ToChat**, for example
 `http://203.0.113.10:8080` if both services are on that VPS. Connect the
 devices from different networks, such as home Wi-Fi and a mobile hotspot.
-Set the same **Pre-shared key** and run **Check P2P over Internet** on both
-devices within 15 seconds. A successful probe shows
-`Direct P2P over Internet confirmed.`
+Set the same **Pre-shared key** and open the chat on both updated clients
+to start negotiation. For manual diagnostics, run **Check P2P over Internet**
+on both devices within 15 seconds and look for the authenticated reply.
 Wait for `text=ready route=internet` on both clients before sending chat
 text. Send and verify a reply in the normal composer while the server is
 running. For the offline test, stop the test server while the existing
 chat is open. It should show **Direct Internet · server disconnected**,
 and both devices should still be able to send text and receive
-**Delivered directly.**
+**Delivered via Direct LAN.** or **Delivered via Direct Internet.**
 
 During a development check, compare `stun_mapping` and `remote_candidate`
 on both devices. A `peer_reflexive_candidate` records a different UDP
@@ -146,7 +161,7 @@ chat with the same **Pre-shared key**, run **Check encrypted LAN connection**
 on both devices within 15 seconds, and wait for `text=ready` in both terminals.
 
 Type a short message in the normal composer and press **Send**.
-The sender should see **Delivered directly.** after the receiver stores
+The sender should see **Delivered via Direct LAN.** or **Delivered via Direct Internet.** after the receiver stores
 the message in local history. Send a reply from the other device and reopen
 the chat on both devices to verify that each message appears once.
 
@@ -157,10 +172,9 @@ ports, and a shared SHA-256 fingerprint of the message ID, timestamp and text.
 `queued` means KCP accepted the message. `delivered` means the sender received
 confirmation from the other client. These lines appear for direct chat text.
 
-New text up to 8 KiB uses a ready direct LAN or Internet session. Text without a ready
-session and larger messages use WebSocket, as do edits, deletions and
-attachments. If direct delivery is unconfirmed, the outgoing text remains
-in local history and that send ends without a transport change.
+Text above 8 KiB, edits, deletions, and attachments use WebSocket. If a
+message was queued on a direct route and none of the routes confirms
+delivery, it stays in local history for retry.
 
 ## Direct test text on LAN
 
@@ -179,12 +193,12 @@ Test text appears in a toast and is omitted from chat history.
 Start the local server from the LAN instructions and launch both clients
 with `cargo tauri dev`. Open the same chat with the same **Pre-shared key**.
 Run the encrypted LAN check on both clients and wait for `text=ready`.
-Send a message from each device and check for **Delivered directly.**
+Send a message from each device and check for **Delivered via Direct LAN.** or **Delivered via Direct Internet.**
 
 Stop the test server with **Ctrl+C** in its own terminal. Both clients
 should stay signed in with the chat open and show **Direct LAN · server disconnected**.
 Send new text in both directions through the normal composer. The recipient
-should see each message once, and the sender should see **Delivered directly.**
+should see each message once, and the sender should see **Delivered via Direct LAN.** or **Delivered via Direct Internet.**
 
 Choose **Log out** on one device. It should return to login. The other
 device should keep its local chat history and show **Server disconnected**

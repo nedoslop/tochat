@@ -31,9 +31,12 @@ const PACKET_SIZE: usize = 37;
 
 type Nonce = [u8; 16];
 
+pub type PeerSignal = (u64, P2pSignal);
+
 pub struct LanProbe {
     pub peer: i64,
-    pub signals: mpsc::Sender<(u64, P2pSignal)>,
+    pub internet: bool,
+    pub signals: mpsc::Sender<PeerSignal>,
 }
 
 #[derive(Default)]
