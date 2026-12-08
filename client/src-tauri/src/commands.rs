@@ -10,8 +10,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::crypto::{decode_psk, validate_secret, EncryptionConfig, EncryptionMethod};
 use crate::db::{Database, DeliveryRoute, LocalMsg};
 use crate::p2p::{
-    check_connection, DirectMessage, DirectRoute, DirectSender, LanProbe, PeerSignal, ProbeNetwork,
-    SecureLanProbe, TextFrame,
+    check_connection, p2p_debug, DirectMessage, DirectRoute, DirectSender, LanProbe, PeerSignal,
+    ProbeNetwork, SecureLanProbe, TextFrame,
 };
 use crate::protocol::{ClientMsg, MessageKind, P2pSignal, UserStatus};
 use crate::state::{read_theme, theme_path, user_db_path, AppState};
@@ -537,7 +537,7 @@ fn direct_frame_handler(
                             true
                         }
                         Err(_) => {
-                            eprintln!("[p2p direct] peer={peer} text=storage_error");
+                            p2p_debug!("[p2p direct] peer={peer} text=storage_error");
                             false
                         }
                     }
@@ -558,7 +558,7 @@ fn direct_frame_handler(
                         }
                         Ok(false) => true,
                         Err(_) => {
-                            eprintln!("[p2p direct] peer={peer} receipt=storage_error");
+                            p2p_debug!("[p2p direct] peer={peer} receipt=storage_error");
                             false
                         }
                     }

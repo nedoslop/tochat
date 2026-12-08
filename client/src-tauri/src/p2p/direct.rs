@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
+#[cfg(debug_assertions)]
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, oneshot, Mutex};
@@ -14,7 +15,7 @@ use tokio::task::{self, JoinHandle};
 use tokio::time::{self, Instant, MissedTickBehavior};
 
 use super::text::{DirectMessage, TextChannel, TextFrame, MAX_DATAGRAM, MAX_TEST_TEXT_BYTES};
-use super::{random_nonce, Nonce, SecureLanProbe, ACK, PROBE};
+use super::{p2p_debug, random_nonce, Nonce, SecureLanProbe, ACK, PROBE};
 
 const PING: u8 = 3;
 const PONG: u8 = 4;
@@ -30,9 +31,11 @@ struct SendText {
 
 struct PendingReceipt {
     confirmed: oneshot::Sender<()>,
+    #[cfg(debug_assertions)]
     hash: Option<[u8; 32]>,
 }
 
+#[cfg(debug_assertions)]
 fn message_hash(message: &DirectMessage) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(message.id.as_bytes());
@@ -41,6 +44,7 @@ fn message_hash(message: &DirectMessage) -> [u8; 32] {
     hash.finalize().into()
 }
 
+#[cfg(debug_assertions)]
 fn log_message(stage: &str, from: SocketAddr, to: SocketAddr, hash: [u8; 32]) {
     eprintln!(
         "[p2p direct] message={stage} transport=udp from={from} to={to} sha256={}",
@@ -113,6 +117,7 @@ pub enum DirectRoute {
 const ROUTE_PREFERENCE: &[DirectRoute] =
     &[DirectRoute::Lan, DirectRoute::Internet, DirectRoute::Turn];
 
+#[cfg(debug_assertions)]
 impl DirectRoute {
     fn as_str(self) -> &'static str {
         match self {
@@ -153,7 +158,7 @@ impl DirectTransport {
 
     async fn maintain<F>(
         self,
-        peer: i64,
+        _peer: i64,
         mut outgoing: mpsc::Receiver<SendText>,
         ready: &AtomicBool,
         availability_changed: &AvailabilityChanged,
@@ -169,11 +174,8 @@ impl DirectTransport {
         let mut challenge = None;
         let mut established = false;
         let mut receipts = HashMap::<String, PendingReceipt>::new();
-        let local = if cfg!(debug_assertions) {
-            self.socket.local_addr().ok()
-        } else {
-            None
-        };
+        #[cfg(debug_assertions)]
+        let local = self.socket.local_addr().ok();
         let mut buffer = [0; MAX_DATAGRAM + 1];
         let clock = Instant::now();
         let mut text_tick = time::interval(TEXT_INTERVAL);
@@ -181,7 +183,7 @@ impl DirectTransport {
         let mut text = match TextChannel::new() {
             Ok(channel) => Some(channel),
             Err(_) => {
-                eprintln!("[p2p direct] peer={peer} text=closed reason=entropy_error");
+                p2p_debug!("[p2p direct] peer={_peer} text=closed reason=entropy_error");
                 None
             }
         };
@@ -219,12 +221,17 @@ impl DirectTransport {
                     if let (Ok(()), TextFrame::Message(message), Some(receipt)) =
                         (result, request.frame, request.receipt)
                     {
+                        #[cfg(debug_assertions)]
                         let hash = local.map(|from| {
                             let hash = message_hash(&message);
                             log_message("queued", from, self.address, hash);
                             hash
                         });
-                        receipts.insert(message.id, PendingReceipt { confirmed: receipt, hash });
+                        receipts.insert(message.id, PendingReceipt {
+                            confirmed: receipt,
+                            #[cfg(debug_assertions)]
+                            hash,
+                        });
                     }
                     let _ = request.result.send(result);
                 }
@@ -236,11 +243,11 @@ impl DirectTransport {
                                 let _ = self.socket.send_to(&packet, self.address).await;
                             }
                         }
-                        Err(reason) => {
+                        Err(_reason) => {
                             text = None;
                             set_ready(ready, false, availability_changed);
                             receipts.clear();
-                            eprintln!("[p2p direct] peer={peer} text=closed reason={reason}");
+                            p2p_debug!("[p2p direct] peer={_peer} text=closed reason={_reason}");
                         }
                     }
                 }
@@ -261,17 +268,23 @@ impl DirectTransport {
                                 Ok(reply) => {
                                     if !was_ready && channel.ready() {
                                         set_ready(ready, true, availability_changed);
-                                        eprintln!("[p2p direct] peer={peer} text=ready route={}", self.route.as_str());
+                                        p2p_debug!("[p2p direct] peer={_peer} text=ready route={}", self.route.as_str());
                                     }
                                     if let Some(reply) = reply {
                                         let _ = self.socket.send_to(&reply, self.address).await;
                                     }
                                     for frame in received {
-                                        let message = match &frame {
+                                        #[cfg(debug_assertions)]
+                                        let hash = match (&frame, local) {
+                                            (TextFrame::Message(message), Some(_)) => Some(message_hash(message)),
+                                            _ => None,
+                                        };
+                                        let message_id = match &frame {
                                             TextFrame::Receipt { id } => {
                                                 let receipt = receipts.remove(id);
                                                 let recorded = on_frame(frame).await;
                                                 if let Some(receipt) = receipt.filter(|_| recorded) {
+                                                    #[cfg(debug_assertions)]
                                                     if let (Some(from), Some(hash)) = (local, receipt.hash) {
                                                         log_message("delivered", from, source, hash);
                                                     }
@@ -279,26 +292,27 @@ impl DirectTransport {
                                                 }
                                                 continue;
                                             }
-                                            TextFrame::Message(message) => {
-                                                Some((message.id.clone(), local.map(|_| message_hash(message))))
-                                            }
+                                            TextFrame::Message(message) => Some(message.id.clone()),
                                             TextFrame::Test { .. } => None,
                                         };
-                                        if let (true, Some((id, hash))) = (on_frame(frame).await, message) {
+                                        if let (true, Some(id)) = (on_frame(frame).await, message_id) {
+                                            #[cfg(debug_assertions)]
                                             if let (Some(to), Some(hash)) = (local, hash) {
                                                 log_message("received", source, to, hash);
                                             }
-                                            if channel.send(&TextFrame::Receipt { id }).is_err() {
-                                                eprintln!("[p2p direct] peer={peer} text=receipt_not_queued");
+                                            let _receipt_result = channel.send(&TextFrame::Receipt { id });
+                                            #[cfg(debug_assertions)]
+                                            if _receipt_result.is_err() {
+                                                eprintln!("[p2p direct] peer={_peer} text=receipt_not_queued");
                                             }
                                         }
                                     }
                                 }
-                                Err(reason) => {
+                                Err(_reason) => {
                                     text = None;
                                     set_ready(ready, false, availability_changed);
                                     receipts.clear();
-                                    eprintln!("[p2p direct] peer={peer} text=closed reason={reason}");
+                                    p2p_debug!("[p2p direct] peer={_peer} text=closed reason={_reason}");
                                 }
                             }
                         }
@@ -322,7 +336,7 @@ impl DirectTransport {
                             idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
                             if !established {
                                 established = true;
-                                eprintln!("[p2p direct] peer={peer} session=established");
+                                p2p_debug!("[p2p direct] peer={_peer} session=established");
                                 if let Some(hello) = text.as_ref().and_then(|channel| channel.hello(&self.cipher.text)) {
                                     let _ = self.socket.send_to(&hello, self.address).await;
                                 }
@@ -461,9 +475,9 @@ impl DirectSessions {
         let ready = Arc::new(AtomicBool::new(false));
         let task_ready = ready.clone();
         let availability_changed = self.availability_changed.clone();
-        eprintln!("[p2p direct] peer={peer} session=connecting");
+        p2p_debug!("[p2p direct] peer={peer} session=connecting");
         let task = tokio::spawn(async move {
-            let reason = transport
+            let _reason = transport
                 .maintain(
                     peer,
                     receiver,
@@ -480,7 +494,7 @@ impl DirectSessions {
                 {
                     sessions.remove(&key);
                     set_ready(&task_ready, false, &*availability_changed);
-                    eprintln!("[p2p direct] peer={peer} session=closed reason={reason}");
+                    p2p_debug!("[p2p direct] peer={peer} session=closed reason={_reason}");
                 }
             }
         });
@@ -492,7 +506,7 @@ impl DirectSessions {
                 ready,
             },
         ) {
-            eprintln!("[p2p direct] peer={peer} session=replaced");
+            p2p_debug!("[p2p direct] peer={peer} session=replaced");
             if old.ready.load(Ordering::Relaxed) {
                 (self.availability_changed)();
             }
@@ -562,7 +576,7 @@ impl DirectSessions {
                 return true;
             }
             removed_ready |= session.ready.load(Ordering::Relaxed);
-            eprintln!("[p2p direct] peer={peer} session=closed reason=local");
+            p2p_debug!("[p2p direct] peer={peer} session=closed reason=local");
             false
         });
         if removed_ready {

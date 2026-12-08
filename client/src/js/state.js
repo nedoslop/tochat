@@ -47,6 +47,8 @@ export function persistMyStatus(status) {
 }
 
 export const state = {
+  developmentBuild: false,
+
   // Logged-in user (id + username). Populated on auth-ok.
   meId: null,
   meName: null,

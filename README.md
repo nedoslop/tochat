@@ -557,5 +557,12 @@ appears once in history.
 
 ## Release preparation
 
-Remove the temporary P2P logs before packaging the release, including the
-probe diagnostics and the per-message endpoint and fingerprint logs.
+Development builds log P2P probes, session changes, and per-message delivery
+fingerprints for testing. Release builds omit those diagnostics and the
+fingerprint calculation. The chat still shows the route, delivery confirmation,
+and manual connection-check result.
+
+Build each desktop package with `cargo tauri build` from the `client` directory.
+Repeat the two-device LAN, direct Internet, and TURN checks with the packaged
+clients. Check text delivery after stopping the separate test ToChat and
+confirm that reconnect and sign-out still work.

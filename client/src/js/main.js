@@ -144,12 +144,10 @@ async function saveProfile() {
 
 // ---------- boot ----------
 
-let allowDirectTextTest = false;
-
 async function configureBuildUi() {
   try {
     const isRelease = await invoke("is_release");
-    allowDirectTextTest = !isRelease;
+    state.developmentBuild = !isRelease;
     if (isRelease)
       document.addEventListener("contextmenu", (e) => e.preventDefault());
   } catch (_) {}
@@ -452,7 +450,7 @@ async function init() {
     document.getElementById("check-encrypted-lan-btn").hidden = hideP2pChecks;
     document.getElementById("check-internet-p2p-btn").hidden = hideP2pChecks;
     document.getElementById("send-direct-test-text-btn").hidden =
-      hideP2pChecks || !allowDirectTextTest;
+      hideP2pChecks || !state.developmentBuild;
     m.hidden = !wasHidden;
   };
   const checkP2p = async (ev) => {
@@ -483,7 +481,7 @@ async function init() {
   document.getElementById("send-direct-test-text-btn").onclick = async () => {
     closeAllMenus();
     const peer = state.currentPeer;
-    if (!allowDirectTextTest || peer === null || peer === NOTES_PEER || state.blocked.has(peer)) {
+    if (!state.developmentBuild || peer === null || peer === NOTES_PEER || state.blocked.has(peer)) {
       return;
     }
     const text = await showPrompt("Run the encrypted LAN check on both devices first.", {

@@ -11,6 +11,14 @@ mod text;
 #[path = "p2p/turn.rs"]
 mod turn;
 
+macro_rules! p2p_debug {
+    ($($argument:tt)*) => {{
+        #[cfg(debug_assertions)]
+        eprintln!($($argument)*);
+    }};
+}
+pub(crate) use p2p_debug;
+
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -70,6 +78,7 @@ pub fn signal_route(signal: &P2pSignal) -> DirectRoute {
     }
 }
 
+#[cfg(any(test, debug_assertions))]
 #[derive(Default)]
 struct ProbeDiagnostics {
     peer_signals: usize,
@@ -80,7 +89,9 @@ struct ProbeDiagnostics {
     valid_packets: usize,
 }
 
+#[cfg(any(test, debug_assertions))]
 impl ProbeDiagnostics {
+    #[cfg(debug_assertions)]
     fn record_send(&mut self, mode: &str, result: std::io::Result<usize>) {
         if result.is_ok() {
             if self.udp_sent == 0 {
@@ -124,26 +135,29 @@ pub async fn check_connection(
     if route != DirectRoute::Lan && protection.is_none() {
         return Err("Internet and TURN checks require a chat pre-shared key".into());
     }
+    #[cfg(debug_assertions)]
     let mode = match (route, protection.is_some()) {
         (DirectRoute::Turn, _) => "turn",
         (DirectRoute::Internet, _) => "internet",
         (DirectRoute::Lan, true) => "encrypted-lan",
         (DirectRoute::Lan, false) => "lan",
     };
-    eprintln!("[p2p {mode}] check=started");
+    p2p_debug!("[p2p {mode}] check=started");
     let (socket, stun_candidate, turn_candidate, turn_endpoint) = match network {
         ProbeNetwork::Lan(ip) => (bind_probe(ip).await?.into(), None, None, None),
         ProbeNetwork::Internet { local_ip, stun } => {
             let socket = bind_probe(local_ip).await?;
-            eprintln!("[p2p {mode}] stun=started");
-            let candidate = stun::discover(&socket, stun).await.inspect_err(|error| {
+            p2p_debug!("[p2p {mode}] stun=started");
+            let candidate = stun::discover(&socket, stun).await;
+            #[cfg(debug_assertions)]
+            if let Err(error) = &candidate {
                 eprintln!("[p2p {mode}] stun=failed reason={error}");
-            })?;
-            eprintln!("[p2p {mode}] stun=public_mapping_received");
-            if cfg!(debug_assertions) {
-                if let Ok(local_address) = socket.local_addr() {
-                    eprintln!("[p2p {mode}] stun_mapping local={local_address} public={candidate}");
-                }
+            }
+            let candidate = candidate?;
+            p2p_debug!("[p2p {mode}] stun=public_mapping_received");
+            #[cfg(debug_assertions)]
+            if let Ok(local_address) = socket.local_addr() {
+                eprintln!("[p2p {mode}] stun_mapping local={local_address} public={candidate}");
             }
             (socket.into(), Some(candidate), None, None)
         }
@@ -194,7 +208,7 @@ pub async fn check_connection(
         signal: offer,
     })
     .map_err(|_| "Server connection closed".to_string())?;
-    eprintln!("[p2p {mode}] signal=offer_queued");
+    p2p_debug!("[p2p {mode}] signal=offer_queued");
 
     let deadline = time::sleep(CHECK_TIMEOUT);
     tokio::pin!(deadline);
@@ -202,6 +216,7 @@ pub async fn check_connection(
     interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut routes = HashSet::new();
     let mut confirmed_route = None;
+    #[cfg(debug_assertions)]
     let mut diagnostics = ProbeDiagnostics::default();
     // An extra byte lets us reject oversized datagrams even when the OS truncates them.
     let mut buffer = [0; SECURE_PACKET_SIZE + 1];
@@ -209,16 +224,19 @@ pub async fn check_connection(
     loop {
         tokio::select! {
             _ = &mut deadline => {
-                let result = if confirmed_route.is_some() {
-                    "confirmed"
-                } else {
-                    diagnostics.timeout_reason(!routes.is_empty())
-                };
-                eprintln!(
-                    "[p2p {mode}] result={result} peer_signals={} routes={} udp_sent={} udp_send_errors={} udp_received={} candidate_datagrams={} valid_packets={}",
-                    diagnostics.peer_signals, routes.len(), diagnostics.udp_sent, diagnostics.udp_send_errors,
-                    diagnostics.udp_received, diagnostics.candidate_datagrams, diagnostics.valid_packets,
-                );
+                #[cfg(debug_assertions)]
+                {
+                    let result = if confirmed_route.is_some() {
+                        "confirmed"
+                    } else {
+                        diagnostics.timeout_reason(!routes.is_empty())
+                    };
+                    eprintln!(
+                        "[p2p {mode}] result={result} peer_signals={} routes={} udp_sent={} udp_send_errors={} udp_received={} candidate_datagrams={} valid_packets={}",
+                        diagnostics.peer_signals, routes.len(), diagnostics.udp_sent, diagnostics.udp_send_errors,
+                        diagnostics.udp_received, diagnostics.candidate_datagrams, diagnostics.valid_packets,
+                    );
+                }
                 if let Some((address, attempt)) = confirmed_route {
                     return Ok(protection.map(|cipher| DirectTransport::new(
                         socket, address, attempt, routes, cipher,
@@ -240,10 +258,13 @@ pub async fn check_connection(
                 let Some((from_session, signal)) = incoming else {
                     return Err("Server connection closed".into());
                 };
-                if diagnostics.peer_signals == 0 {
-                    eprintln!("[p2p {mode}] signal=peer_signal_received");
+                #[cfg(debug_assertions)]
+                {
+                    if diagnostics.peer_signals == 0 {
+                        eprintln!("[p2p {mode}] signal=peer_signal_received");
+                    }
+                    diagnostics.peer_signals += 1;
                 }
-                diagnostics.peer_signals += 1;
                 if signal_route(&signal) != route || signal.secure.unwrap_or(false) != protection.is_some() {
                     continue;
                 }
@@ -266,12 +287,11 @@ pub async fn check_connection(
                             && routes.insert((remote.into(), remote_nonce))
                     }),
                 };
+                #[cfg(debug_assertions)]
                 if added {
                     eprintln!("[p2p {mode}] signal=routes_added routes={}", routes.len());
-                    if cfg!(debug_assertions) {
-                        if let Some(remote) = signal.stun_candidate {
-                            eprintln!("[p2p {mode}] signal=remote_candidate advertised={remote}");
-                        }
+                    if let Some(remote) = signal.stun_candidate {
+                        eprintln!("[p2p {mode}] signal=remote_candidate advertised={remote}");
                     }
                 }
                 if added && signal.reply_to.is_none() {
@@ -290,7 +310,9 @@ pub async fn check_connection(
             _ = interval.tick(), if confirmed_route.is_none() => {
                 for &(address, nonce) in &routes {
                     let frame = encode_probe(protection.as_ref(), PROBE, nonce, challenge)?;
-                    diagnostics.record_send(mode, socket.send_to(&frame, address).await);
+                    let _send_result = socket.send_to(&frame, address).await;
+                    #[cfg(debug_assertions)]
+                    diagnostics.record_send(mode, _send_result);
                 }
             }
             result = socket.recv_from(&mut buffer) => {
@@ -300,13 +322,19 @@ pub async fn check_connection(
                     Err(error) if matches!(error.kind(), ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused) => continue,
                     Err(error) => return Err(format!("P2P socket error: {error}")),
                 };
-                diagnostics.udp_received += 1;
+                #[cfg(debug_assertions)]
+                {
+                    diagnostics.udp_received += 1;
+                }
                 if !routes.iter().any(|(candidate, _)| {
                     *candidate == address || (stun_candidate.is_some() && candidate.ip() == address.ip())
                 }) {
                     continue;
                 }
-                diagnostics.candidate_datagrams += 1;
+                #[cfg(debug_assertions)]
+                {
+                    diagnostics.candidate_datagrams += 1;
+                }
                 let Some((kind, nonce, echo)) = decode_probe(protection.as_ref(), &buffer[..size]) else { continue };
                 if !matches!(kind, PROBE | ACK) {
                     continue;
@@ -320,15 +348,19 @@ pub async fn check_connection(
                     {
                         continue;
                     }
-                    if cfg!(debug_assertions) {
-                        eprintln!("[p2p {mode}] udp=peer_reflexive_candidate observed={address}");
-                    }
+                    p2p_debug!("[p2p {mode}] udp=peer_reflexive_candidate observed={address}");
                 }
-                diagnostics.valid_packets += 1;
+                #[cfg(debug_assertions)]
+                {
+                    diagnostics.valid_packets += 1;
+                }
                 if kind == PROBE {
                     let frame = encode_probe(protection.as_ref(), ACK, nonce, echo)?;
-                    diagnostics.record_send(mode, socket.send_to(&frame, address).await);
+                    let _send_result = socket.send_to(&frame, address).await;
+                    #[cfg(debug_assertions)]
+                    diagnostics.record_send(mode, _send_result);
                 } else if kind == ACK && echo == challenge && confirmed_route.is_none() {
+                    #[cfg(debug_assertions)]
                     if protection.is_some() {
                         eprintln!("[p2p {mode}] udp=authenticated_ack");
                     } else {

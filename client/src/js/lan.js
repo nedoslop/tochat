@@ -12,5 +12,7 @@ export function refreshLanDiscovery() {
     sessionId,
     revision: ++revision,
     peer: eligible ? peer : null,
-  }).catch((error) => console.error("Could not update LAN discovery", error));
+  }).catch((error) => {
+    if (state.developmentBuild) console.error("Could not update LAN discovery", error);
+  });
 }

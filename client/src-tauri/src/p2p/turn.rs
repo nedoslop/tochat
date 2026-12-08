@@ -7,6 +7,7 @@ use tokio::{net::UdpSocket, runtime::Handle, time};
 use turn::client::{Client, ClientConfig};
 use webrtc_util::Conn;
 
+use super::p2p_debug;
 use crate::protocol::{TurnEndpoint, TurnGrant};
 
 pub struct TurnCredentials {
@@ -44,7 +45,7 @@ impl TurnCredentials {
         match Self::from_file(std::path::PathBuf::from(path)) {
             Ok(credentials) => Some(credentials),
             Err(_) => {
-                eprintln!("Could not load the TURN credentials file");
+                p2p_debug!("Could not load the TURN credentials file");
                 None
             }
         }
