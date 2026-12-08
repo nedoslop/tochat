@@ -122,6 +122,12 @@ pub struct Me {
     pub username: String,
 }
 
+pub struct ActiveFileSend {
+    pub id: String,
+    pub peer: i64,
+    pub cancel: watch::Sender<bool>,
+}
+
 pub struct AppState {
     pub app: AppHandle,
     pub data_dir: PathBuf,
@@ -135,6 +141,7 @@ pub struct AppState {
     pub ws: Mutex<Option<WsSession>>,
     pub lan_discovery: Mutex<LanDiscovery>,
     pub direct_sessions: DirectSessions,
+    pub outgoing_file: Mutex<Option<ActiveFileSend>>,
     pub turn_credentials: Option<Arc<TurnCredentials>>,
     /// Per-peer encryption state (in memory; persisted in the local DB).
     pub encryption: RwLock<EncryptionMap>,
@@ -160,6 +167,7 @@ impl AppState {
             ws: Mutex::new(None),
             lan_discovery: Mutex::default(),
             turn_credentials: TurnCredentials::from_environment().map(Arc::new),
+            outgoing_file: Mutex::new(None),
             direct_sessions: DirectSessions::new(move || {
                 let _ = direct_app.emit("direct-peers-changed", ());
             }),
@@ -182,9 +190,18 @@ impl AppState {
     }
 
     pub async fn close_direct_sessions(&self, matches: impl Fn(i64) -> bool) {
+        self.cancel_outgoing_file(&matches).await;
         let mut discovery = self.lan_discovery.lock().await;
         discovery.cancel(&matches);
         self.direct_sessions.close_matching(matches).await;
+    }
+
+    pub async fn cancel_outgoing_file(&self, matches: impl Fn(i64) -> bool) {
+        if let Some(active) = self.outgoing_file.lock().await.as_ref() {
+            if matches(active.peer) {
+                active.cancel.send_replace(true);
+            }
+        }
     }
 
     pub async fn active_db(&self) -> Result<Arc<Database>, String> {

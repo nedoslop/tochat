@@ -5,16 +5,16 @@ use serde::Serialize;
 use serde_json::json;
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::crypto::{decode_psk, validate_secret, EncryptionConfig, EncryptionMethod};
 use crate::db::{Database, DeliveryRoute, LocalMsg};
 use crate::p2p::{
-    check_connection, p2p_debug, send_direct_text, DirectMessage, DirectRoute, LanProbe,
-    PeerSignal, ProbeNetwork, SecureLanProbe, TextFrame,
+    check_connection, p2p_debug, send_direct_text, AttachmentKind, DirectAttachment, DirectMessage,
+    DirectRoute, FileAttempt, LanProbe, PeerSignal, ProbeNetwork, SecureLanProbe, TextFrame,
 };
 use crate::protocol::{ClientMsg, MessageKind, P2pSignal, UserStatus};
-use crate::state::{read_theme, theme_path, user_db_path, AppState};
+use crate::state::{read_theme, theme_path, user_db_path, ActiveFileSend, AppState};
 use crate::util::{decode_data_url, decode_payload_bytes, now_ms, random_id};
 use crate::ws;
 
@@ -525,25 +525,22 @@ fn direct_frame_handler(
             let Some(state) = app_state.upgrade() else {
                 return false;
             };
-            match frame {
+            if *state.login_id.borrow() != login_id {
+                return false;
+            }
+            let mut local = match frame {
                 TextFrame::Message(message) => {
-                    let mut local = LocalMsg::new_text(message.id, message.ts, "in", message.text);
-                    local.delivery_route = Some(delivery_route);
-                    match db.store_direct_text(peer, &local).await {
-                        Ok(inserted) => {
-                            if inserted {
-                                ws::publish_incoming(&state, peer, &local).await;
-                            }
-                            true
-                        }
-                        Err(_) => {
-                            p2p_debug!("[p2p direct] peer={peer} text=storage_error");
-                            false
-                        }
-                    }
+                    LocalMsg::new_text(message.id, message.ts, "in", message.text)
+                }
+                TextFrame::FileReceived(file) => {
+                    let payload = file.payload();
+                    let kind = file.offer.kind.as_str();
+                    let mut local = LocalMsg::new_text(file.offer.id, file.offer.ts, "in", payload);
+                    local.kind = kind.into();
+                    local
                 }
                 TextFrame::Receipt { id } => {
-                    match db.confirm_direct_delivery(peer, &id, delivery_route).await {
+                    return match db.confirm_direct_delivery(peer, &id, delivery_route).await {
                         Ok(true) => {
                             let _ = state.app.emit(
                                 "direct-delivery-confirmed",
@@ -561,15 +558,28 @@ fn direct_frame_handler(
                             p2p_debug!("[p2p direct] peer={peer} receipt=storage_error");
                             false
                         }
-                    }
+                    };
                 }
                 TextFrame::Test { text } if cfg!(debug_assertions) => {
                     let _ = state
                         .app
                         .emit("direct-test-text", json!({ "peer": peer, "text": text }));
+                    return true;
+                }
+                _ => return false,
+            };
+            local.delivery_route = Some(delivery_route);
+            match db.store_direct_message(peer, &local).await {
+                Ok(inserted) => {
+                    if inserted {
+                        ws::publish_incoming(&state, peer, &local).await;
+                    }
                     true
                 }
-                _ => false,
+                Err(_) => {
+                    p2p_debug!("[p2p direct] peer={peer} message=storage_error");
+                    false
+                }
             }
         })
     }
@@ -609,7 +619,7 @@ pub async fn send_message(
             let db = state.active_db().await?;
             let mut message = LocalMsg::new_text(random_id(), now_ms(), "out", text);
             message.direct_pending = true;
-            if !db.store_direct_text(to, &message).await? {
+            if !db.store_direct_message(to, &message).await? {
                 return Err("Message ID conflicts with existing history".into());
             }
             drop(lifecycle);
@@ -638,13 +648,19 @@ pub async fn retry_text_message(
         .filter(|message| {
             peer > 0
                 && message.direction == "out"
-                && message.kind == "text"
                 && message.direct_pending
                 && message.ts == message.edit_ts
-                && DirectMessage::supports(&message.payload)
         })
         .ok_or("This message has no pending direct delivery")?;
     drop(lifecycle);
+    if let Some(kind) = AttachmentKind::from_kind(&message.kind) {
+        let file = DirectAttachment::from_payload(id, message.ts, kind, &message.payload)
+            .ok_or("Unsupported attachment")?;
+        return send_saved_attachment(&state, &db, login_id, peer, message, file, true).await;
+    }
+    if message.kind != "text" || !DirectMessage::supports(&message.payload) {
+        return Err("Unsupported message".into());
+    }
     send_saved_text(&state, &db, login_id, peer, message, true).await
 }
 
@@ -679,6 +695,18 @@ async fn send_saved_text(
     })
     .await;
 
+    finish_saved_send(state, db, login_id, peer, message, attempted, retry).await
+}
+
+async fn finish_saved_send(
+    state: &AppState,
+    db: &Database,
+    login_id: u64,
+    peer: i64,
+    message: LocalMsg,
+    attempted: bool,
+    retry: bool,
+) -> Result<TextSendResult, String> {
     let _lifecycle = state.login_lifecycle.lock().await;
     let latest = db
         .get_message(peer, &message.id)
@@ -701,7 +729,7 @@ async fn send_saved_text(
     } else if state.lan_discovery.lock().await.blocked.contains(&peer) {
         Err("This contact is blocked".into())
     } else {
-        relay_saved_text(state, peer, &message).await
+        relay_saved_message(state, peer, &message).await
     };
     let direct_delivery = match relayed {
         Ok(()) => {
@@ -713,7 +741,7 @@ async fn send_saved_text(
         Err(_) if attempted => DirectDelivery::Unconfirmed,
         Err(error) => {
             if !retry {
-                db.discard_unsent_text(peer, &message).await;
+                db.discard_unsent_message(peer, &message).await;
             }
             return Err(error);
         }
@@ -740,13 +768,17 @@ async fn send_saved_text(
 fn is_pending_version(latest: &LocalMsg, original: &LocalMsg) -> bool {
     latest.direct_pending
         && latest.direction == "out"
-        && latest.kind == "text"
+        && latest.kind == original.kind
         && latest.ts == original.ts
         && latest.edit_ts == original.edit_ts
         && latest.payload == original.payload
 }
 
-async fn relay_saved_text(state: &AppState, peer: i64, message: &LocalMsg) -> Result<(), String> {
+async fn relay_saved_message(
+    state: &AppState,
+    peer: i64,
+    message: &LocalMsg,
+) -> Result<(), String> {
     let tx = server_sender(state).await?;
     let payload = state
         .encryption
@@ -759,7 +791,7 @@ async fn relay_saved_text(state: &AppState, peer: i64, message: &LocalMsg) -> Re
         to: peer,
         id: message.id.clone(),
         ts: message.ts,
-        kind: MessageKind::Text,
+        kind: kind_from_str(&message.kind),
         payload,
     })
     .map_err(|_| "connection closed".into())
@@ -779,6 +811,150 @@ enum DirectDelivery {
     Confirmed,
     Unconfirmed,
     Relayed,
+}
+
+async fn send_saved_attachment(
+    state: &AppState,
+    db: &Database,
+    login_id: u64,
+    peer: i64,
+    mut message: LocalMsg,
+    file: DirectAttachment,
+    retry: bool,
+) -> Result<TextSendResult, String> {
+    let (cancel, mut cancelled) = watch::channel(false);
+    {
+        let _lifecycle = state.login_lifecycle.lock().await;
+        if *state.login_id.borrow() != login_id {
+            return Err("Login changed while sending the file".into());
+        }
+        let mut active = state.outgoing_file.lock().await;
+        if active.is_some() {
+            return Err("Another file transfer is in progress".into());
+        }
+        if !retry {
+            message.direct_pending = true;
+            if !db.store_direct_message(peer, &message).await? {
+                return Err("Message ID conflicts with existing history".into());
+            }
+        }
+        *active = Some(ActiveFileSend {
+            id: message.id.clone(),
+            peer,
+            cancel,
+        });
+    }
+
+    let mut attempted = false;
+    let mut complete_queued = false;
+    let mut tried = Vec::new();
+    while !*cancelled.borrow() {
+        let senders = {
+            let _lifecycle = state.login_lifecycle.lock().await;
+            if *state.login_id.borrow() != login_id
+                || state.lan_discovery.lock().await.blocked.contains(&peer)
+                || !db
+                    .get_message(peer, &message.id)
+                    .await
+                    .is_some_and(|latest| is_pending_version(&latest, &message))
+            {
+                break;
+            }
+            state.direct_sessions.file_senders(peer).await
+        };
+        let Some((route, sender)) = senders
+            .into_iter()
+            .find(|(route, _)| !tried.contains(route))
+        else {
+            break;
+        };
+        tried.push(route);
+        // An empty attachment can be committed as soon as the offer arrives.
+        complete_queued |= file.offer.size == 0;
+        let emit_progress = |sent| {
+            let _ = state.app.emit(
+                "file-transfer-progress",
+                json!({
+                    "session_id": login_id,
+                    "id": message.id,
+                    "name": file.offer.name,
+                    "sent": sent,
+                    "total": file.offer.size,
+                    "route": DeliveryRoute::from(route),
+                }),
+            );
+        };
+        emit_progress(0);
+        let mut percent = 0;
+        let result = tokio::select! {
+            biased;
+            _ = cancelled.changed() => {
+                sender.abort_file(&message.id).await;
+                break;
+            }
+            result = sender.send_attachment(&file, |sent| {
+                complete_queued |= sent == file.offer.size;
+                let progress = 100 * sent / file.offer.size.max(1);
+                if progress > percent {
+                    percent = progress;
+                    emit_progress(sent);
+                }
+            }) => result,
+        };
+        attempted |= result != FileAttempt::NotStarted;
+        if result == FileAttempt::Confirmed {
+            break;
+        }
+    }
+
+    let was_cancelled = {
+        let mut active = state.outgoing_file.lock().await;
+        let was_cancelled = *cancelled.borrow();
+        *active = None;
+        was_cancelled
+    };
+    let _ = state.app.emit(
+        "file-transfer-ended",
+        json!({ "session_id": login_id, "id": message.id }),
+    );
+    if was_cancelled {
+        let latest = db.get_message(peer, &message.id).await;
+        if let Some(latest) = latest {
+            if latest
+                .delivery_route
+                .is_some_and(DeliveryRoute::has_peer_receipt)
+            {
+                return Ok(TextSendResult {
+                    message: latest,
+                    direct_delivery: Some(DirectDelivery::Confirmed),
+                });
+            }
+            if complete_queued {
+                return Ok(TextSendResult {
+                    message: latest,
+                    direct_delivery: Some(DirectDelivery::Unconfirmed),
+                });
+            }
+            if !retry {
+                db.discard_unsent_message(peer, &message).await;
+            }
+        }
+        return Err("File transfer cancelled".into());
+    }
+    finish_saved_send(state, db, login_id, peer, message, attempted, retry).await
+}
+
+#[tauri::command]
+pub async fn cancel_file_transfer(
+    id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    if let Some(active) = state.outgoing_file.lock().await.as_ref() {
+        if active.id == id {
+            active.cancel.send_replace(true);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -834,6 +1010,23 @@ pub async fn send_media(
     }
     let id = random_id();
     let ts = now_ms();
+    if let Some(kind) = AttachmentKind::from_kind(k.as_str()) {
+        let lifecycle = state.login_lifecycle.lock().await;
+        let has_direct_file_route = !state.direct_sessions.file_senders(to).await.is_empty();
+        let file = has_direct_file_route
+            .then(|| DirectAttachment::from_payload(id.clone(), ts, kind, &payload))
+            .flatten();
+        if let Some(file) = file {
+            let login_id = *state.login_id.borrow();
+            let db = state.active_db().await?;
+            let mut message = LocalMsg::new_text(id, ts, "out", payload);
+            message.kind = kind.as_str().into();
+            drop(lifecycle);
+            return send_saved_attachment(&state, &db, login_id, to, message, file, false)
+                .await
+                .map(|result| result.message);
+        }
+    }
     send_outgoing(&state, to, &id, ts, ts, k, &payload, false).await?;
     Ok(LocalMsg {
         id,

@@ -228,6 +228,7 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64
             session.cancel_p2p_probes(blocked);
             discovery.cancel(blocked);
             state.direct_sessions.close_matching(blocked).await;
+            state.cancel_outgoing_file(blocked).await;
             drop(discovery);
             drop(ws);
             let _ = state.app.emit("blocked", json!(users));

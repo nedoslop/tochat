@@ -1,3 +1,5 @@
+#[path = "p2p/attachment.rs"]
+mod attachment;
 #[path = "p2p/direct.rs"]
 mod direct;
 #[path = "p2p/discovery.rs"]
@@ -31,10 +33,11 @@ use tokio::sync::mpsc;
 use tokio::time::{self, Instant, MissedTickBehavior};
 
 use crate::protocol::{ClientMsg, P2pSignal, TurnEndpoint};
+pub use attachment::{AttachmentKind, DirectAttachment};
 use direct::DatagramSocket;
 #[cfg(test)]
 pub use direct::DirectSender;
-pub use direct::{send_direct_text, DirectRoute, DirectSessions, DirectTransport};
+pub use direct::{send_direct_text, DirectRoute, DirectSessions, DirectTransport, FileAttempt};
 pub use secure::SecureLanProbe;
 use secure::SECURE_PACKET_SIZE;
 pub use text::{DirectMessage, TextFrame};

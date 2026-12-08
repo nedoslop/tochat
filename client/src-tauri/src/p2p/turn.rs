@@ -263,9 +263,10 @@ mod tests {
     use crate::db::{Database, DeliveryRoute, LocalMsg};
     use crate::p2p::direct::DatagramSocket;
     use crate::p2p::{
-        random_nonce, DirectMessage, DirectRoute, DirectSessions, DirectTransport, SecureLanProbe,
-        TextFrame,
+        random_nonce, AttachmentKind, DirectAttachment, DirectMessage, DirectRoute, DirectSessions,
+        DirectTransport, FileAttempt, SecureLanProbe, TextFrame,
     };
+    use base64::{engine::general_purpose::STANDARD, Engine};
     use std::collections::HashSet;
     use tokio::sync::mpsc;
 
@@ -304,7 +305,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires an authenticated coturn test listener"]
-    async fn encrypted_text_over_coturn() {
+    async fn encrypted_chat_over_coturn() {
         let path = std::env::var("TOCHAT_TEST_TURN_CREDENTIALS")
             .expect("set the test credential file path");
         let mut credentials = TurnCredentials::from_file(path).expect("read test credentials");
@@ -350,26 +351,33 @@ mod tests {
                         let received = received.clone();
                         let db = db.clone();
                         async move {
-                            match frame {
+                            let mut row = match frame {
                                 TextFrame::Message(message) => {
-                                    let mut row = LocalMsg::new_text(
-                                        message.id,
-                                        message.ts,
-                                        "in",
-                                        message.text,
-                                    );
-                                    row.delivery_route = Some(DeliveryRoute::Turn);
-                                    match db.store_direct_text(peer, &row).await {
-                                        Ok(true) => received.send(row.payload).is_ok(),
-                                        Ok(false) => true,
-                                        Err(_) => false,
-                                    }
+                                    LocalMsg::new_text(message.id, message.ts, "in", message.text)
                                 }
-                                TextFrame::Receipt { id } => db
-                                    .confirm_direct_delivery(peer, &id, DeliveryRoute::Turn)
-                                    .await
-                                    .is_ok(),
-                                TextFrame::Test { .. } => false,
+                                TextFrame::FileReceived(file) => {
+                                    let mut row = LocalMsg::new_text(
+                                        file.offer.id.clone(),
+                                        file.offer.ts,
+                                        "in",
+                                        file.payload(),
+                                    );
+                                    row.kind = file.offer.kind.as_str().into();
+                                    row
+                                }
+                                TextFrame::Receipt { id } => {
+                                    return db
+                                        .confirm_direct_delivery(peer, &id, DeliveryRoute::Turn)
+                                        .await
+                                        .is_ok();
+                                }
+                                _ => return false,
+                            };
+                            row.delivery_route = Some(DeliveryRoute::Turn);
+                            match db.store_direct_message(peer, &row).await {
+                                Ok(true) => received.send(row.payload).is_ok(),
+                                Ok(false) => true,
+                                Err(_) => false,
                             }
                         }
                     },
@@ -377,11 +385,11 @@ mod tests {
                 .await;
         }
 
-        time::timeout(Duration::from_secs(15), async {
+        time::timeout(Duration::from_secs(90), async {
             async fn sender(sessions: &DirectSessions, peer: i64) -> crate::p2p::DirectSender {
                 loop {
                     if let Some((route, sender)) =
-                        sessions.message_senders(peer).await.into_iter().next()
+                        sessions.file_senders(peer).await.into_iter().next()
                     {
                         assert_eq!(route, DirectRoute::Turn);
                         return sender;
@@ -409,7 +417,7 @@ mod tests {
                 let id = crate::util::random_id();
                 let mut row = LocalMsg::new_text(id.clone(), 1, "out", text.into());
                 row.direct_pending = true;
-                assert!(db.store_direct_text(peer, &row).await.unwrap());
+                assert!(db.store_direct_message(peer, &row).await.unwrap());
                 let receipt = sender
                     .queue_message(DirectMessage {
                         id: id.clone(),
@@ -425,10 +433,33 @@ mod tests {
                 let saved = db.get_message(peer, &id).await.unwrap();
                 assert_eq!(saved.delivery_route, Some(DeliveryRoute::Turn));
                 assert!(!saved.direct_pending);
+
+                let id = crate::util::random_id();
+                let bytes = (0..96 * 1024).map(|offset| ((offset + peer) % 251) as u8).collect::<Vec<_>>();
+                let payload = serde_json::json!({
+                    "name": "turn-sample.bin",
+                    "data": format!("data:application/octet-stream;base64,{}", STANDARD.encode(&bytes)),
+                })
+                .to_string();
+                let file = DirectAttachment::from_payload(id.clone(), 2, AttachmentKind::File, &payload)
+                    .unwrap();
+                let mut row = LocalMsg::new_text(id.clone(), 2, "out", payload);
+                row.kind = "file".into();
+                row.direct_pending = true;
+                assert!(db.store_direct_message(peer, &row).await.unwrap());
+                assert_eq!(
+                    sender.send_attachment(&file, |_| {}).await,
+                    FileAttempt::Confirmed,
+                );
+                let incoming = inbox.recv().await.unwrap();
+                assert_eq!(crate::util::decode_payload_bytes(&incoming).unwrap(), bytes);
+                let saved = db.get_message(peer, &id).await.unwrap();
+                assert_eq!(saved.delivery_route, Some(DeliveryRoute::Turn));
+                assert!(!saved.direct_pending);
             }
         })
         .await
-        .expect("relay text and receipts in both directions");
+        .expect("relay text, attachments, and receipts in both directions");
 
         tokio::join!(alice.close_matching(|_| true), bob.close_matching(|_| true));
         time::sleep(Duration::from_millis(300)).await;

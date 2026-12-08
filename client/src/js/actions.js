@@ -315,11 +315,15 @@ export async function send() {
 
 export async function retryTextMessage(id) {
   const peer = state.currentPeer;
-  if (sendingText || !Number.isInteger(peer) || peer <= 0 || state.blocked.has(peer)) return;
+  if (!Number.isInteger(peer) || peer <= 0 || state.blocked.has(peer)) return;
+  const isText = state.msgCache[peer]?.find((message) => message.id === id)?.kind === "text";
+  if (isText && sendingText) return;
   const sessionId = state.sessionId;
   const sendButton = document.getElementById("send-btn");
-  sendingText = true;
-  sendButton.disabled = true;
+  if (isText) {
+    sendingText = true;
+    sendButton.disabled = true;
+  }
   try {
     const msg = await invoke("retry_text_message", { peer, id });
     if (state.sessionId !== sessionId) return;
@@ -331,13 +335,16 @@ export async function retryTextMessage(id) {
   } catch (e) {
     if (state.sessionId === sessionId) toast("Retry error: " + e);
   } finally {
-    sendingText = false;
-    sendButton.disabled = false;
+    if (isText) {
+      sendingText = false;
+      sendButton.disabled = false;
+    }
   }
 }
 
 export async function sendMedia(kind, payload) {
   const peer = state.currentPeer;
+  const sessionId = state.sessionId;
   if (peer === null || !Number.isInteger(peer) || peer < 0) return;
   if (state.blocked.has(peer)) {
     return toast(
@@ -346,6 +353,7 @@ export async function sendMedia(kind, payload) {
   }
   try {
     const msg = await invoke("send_media", { to: peer, kind, payload });
+    if (state.sessionId !== sessionId) return;
     if (peer !== NOTES_PEER) {
       state.pending.delete(peer);
       state.peers.add(peer);
@@ -354,7 +362,7 @@ export async function sendMedia(kind, payload) {
     renderSidebar();
     if (state.currentPeer === peer) renderMessages();
   } catch (e) {
-    toast(`Send ${kind} error: ` + e);
+    if (state.sessionId === sessionId) toast(`Send ${kind} error: ` + e);
   }
 }
 
@@ -778,6 +786,9 @@ export function resetToLogin() {
   document.getElementById("chat-menu").hidden = true;
   document.getElementById("blocked-view").hidden = true;
   document.getElementById("pending-view").hidden = true;
+  const transfer = document.getElementById("file-transfer");
+  transfer.hidden = true;
+  delete transfer.dataset.id;
   closeSidebar();
   renderSidebar();
   renderMessages();

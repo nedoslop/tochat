@@ -10,11 +10,16 @@ use serde::Serialize;
 #[cfg(debug_assertions)]
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
 use tokio::task::{self, JoinHandle};
 use tokio::time::{self, Instant, MissedTickBehavior};
 
-use super::text::{DirectMessage, TextChannel, TextFrame, MAX_DATAGRAM, MAX_TEST_TEXT_BYTES};
+use super::attachment::{
+    DirectAttachment, FileChunk, FileInbox, FileOutcome, CHUNK_BYTES, FILE_IDLE,
+};
+use super::text::{
+    DirectMessage, TextChannel, TextFrame, MAX_DATAGRAM, MAX_TEST_TEXT_BYTES, QUEUE_FULL,
+};
 use super::{p2p_debug, random_nonce, Nonce, SecureLanProbe, ACK, PROBE};
 
 const PING: u8 = 3;
@@ -32,6 +37,7 @@ struct SendText {
 
 struct PendingReceipt {
     confirmed: oneshot::Sender<()>,
+    file: bool,
     #[cfg(debug_assertions)]
     hash: Option<[u8; 32]>,
 }
@@ -54,6 +60,12 @@ fn log_message(stage: &str, from: SocketAddr, to: SocketAddr, hash: [u8; 32]) {
 }
 
 type AvailabilityChanged = dyn Fn() + Send + Sync;
+
+#[derive(Default)]
+struct SessionReady {
+    text: AtomicBool,
+    files: AtomicBool,
+}
 
 fn set_ready(ready: &AtomicBool, value: bool, notify: &AvailabilityChanged) {
     if ready.swap(value, Ordering::Relaxed) != value {
@@ -161,7 +173,8 @@ impl DirectTransport {
         self,
         _peer: i64,
         mut outgoing: mpsc::Receiver<SendText>,
-        ready: &AtomicBool,
+        ready: &SessionReady,
+        file_capacity: &Arc<Semaphore>,
         availability_changed: &AvailabilityChanged,
         on_frame: impl Fn(TextFrame) -> F,
     ) -> &'static str
@@ -175,6 +188,7 @@ impl DirectTransport {
         let mut challenge = None;
         let mut established = false;
         let mut receipts = HashMap::<String, PendingReceipt>::new();
+        let mut files = FileInbox::default();
         #[cfg(debug_assertions)]
         let local = self.socket.local_addr().ok();
         let mut buffer = [0; MAX_DATAGRAM + 1];
@@ -214,24 +228,39 @@ impl DirectTransport {
                     } else {
                         text.send(&request.frame)
                     };
-                    if let (Ok(()), TextFrame::Message(message), Some(receipt)) =
-                        (result, request.frame, request.receipt)
-                    {
-                        #[cfg(debug_assertions)]
-                        let hash = local.map(|from| {
-                            let hash = message_hash(&message);
-                            log_message("queued", from, self.address, hash);
-                            hash
-                        });
-                        receipts.insert(message.id, PendingReceipt {
-                            confirmed: receipt,
-                            #[cfg(debug_assertions)]
-                            hash,
-                        });
+                    if let (Ok(()), Some(confirmed)) = (result, request.receipt) {
+                        match request.frame {
+                            TextFrame::Message(message) => {
+                                #[cfg(debug_assertions)]
+                                let hash = local.map(|from| {
+                                    let hash = message_hash(&message);
+                                    log_message("queued", from, self.address, hash);
+                                    hash
+                                });
+                                receipts.insert(message.id, PendingReceipt {
+                                    confirmed,
+                                    file: false,
+                                    #[cfg(debug_assertions)]
+                                    hash,
+                                });
+                            }
+                            TextFrame::FileStart(offer) => {
+                                receipts.insert(offer.id, PendingReceipt {
+                                    confirmed,
+                                    file: true,
+                                    #[cfg(debug_assertions)]
+                                    hash: None,
+                                });
+                            }
+                            _ => {}
+                        }
                     }
                     let _ = request.result.send(result);
                 }
                 _ = text_tick.tick(), if text.ready() => {
+                    if let Some(id) = files.expire() {
+                        let _ = text.send(&TextFrame::FileRejected { id });
+                    }
                     match text.update(clock.elapsed().as_millis() as u32, &self.cipher.text) {
                         Ok(packets) => {
                             for packet in packets {
@@ -259,7 +288,11 @@ impl DirectTransport {
                         };
                         if !was_ready && text.ready() {
                             idle.as_mut().reset(Instant::now() + IDLE_TIMEOUT);
-                            set_ready(ready, true, availability_changed);
+                            // Older clients ignore this frame while still acknowledging KCP.
+                            if let Err(reason) = text.send(&TextFrame::FileSupport) {
+                                return reason;
+                            }
+                            set_ready(&ready.text, true, availability_changed);
                             p2p_debug!("[p2p direct] peer={_peer} text=ready route={}", self.route.as_str());
                         }
                         if let Some(reply) = reply {
@@ -286,6 +319,44 @@ impl DirectTransport {
                                 }
                                 TextFrame::Message(message) => Some(message.id.clone()),
                                 TextFrame::Test { .. } => None,
+                                TextFrame::FileSupport => {
+                                    ready.files.store(true, Ordering::Relaxed);
+                                    continue;
+                                }
+                                TextFrame::FileRejected { id } => {
+                                    if receipts.get(id).is_some_and(|receipt| receipt.file) {
+                                        receipts.remove(id);
+                                    }
+                                    continue;
+                                }
+                                TextFrame::FileAbort { id } => {
+                                    files.abort(id);
+                                    continue;
+                                }
+                                TextFrame::FileStart(_) | TextFrame::FileData(_) => {
+                                    let outcome = match frame {
+                                        TextFrame::FileStart(offer) => files.start(offer, file_capacity),
+                                        TextFrame::FileData(chunk) => files.append(chunk),
+                                        _ => unreachable!(),
+                                    };
+                                    match outcome {
+                                        FileOutcome::Complete(file, _reservation) => {
+                                            let id = file.offer.id.clone();
+                                            let response = if on_frame(TextFrame::FileReceived(file)).await {
+                                                TextFrame::Receipt { id }
+                                            } else {
+                                                TextFrame::FileRejected { id }
+                                            };
+                                            let _ = text.send(&response);
+                                        }
+                                        FileOutcome::Rejected(id) => {
+                                            let _ = text.send(&TextFrame::FileRejected { id });
+                                        }
+                                        FileOutcome::Pending => {}
+                                    }
+                                    continue;
+                                }
+                                TextFrame::FileReceived(_) => continue,
                             };
                             if let (true, Some(id)) = (on_frame(frame).await, message_id) {
                                 #[cfg(debug_assertions)]
@@ -340,6 +411,7 @@ impl DirectTransport {
 pub struct DirectSessions {
     sessions: Arc<Mutex<HashMap<(i64, DirectRoute), Session>>>,
     availability_changed: Arc<AvailabilityChanged>,
+    incoming_files: Arc<Semaphore>,
 }
 
 #[cfg(test)]
@@ -352,12 +424,12 @@ impl Default for DirectSessions {
 struct Session {
     task: JoinHandle<()>,
     outgoing: DirectSender,
-    ready: Arc<AtomicBool>,
+    ready: Arc<SessionReady>,
 }
 
 impl Session {
     fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Relaxed)
+        self.ready.text.load(Ordering::Relaxed)
     }
 }
 
@@ -384,7 +456,7 @@ impl DirectSender {
                 result,
             })
             .map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => "The direct text queue is full",
+                mpsc::error::TrySendError::Full(_) => QUEUE_FULL,
                 mpsc::error::TrySendError::Closed(_) => "The direct session was closed",
             })?;
         response
@@ -399,6 +471,71 @@ impl DirectSender {
             .ok()?;
         Some(confirmed)
     }
+
+    async fn submit_file_frame(&self, frame: TextFrame) -> Result<(), &'static str> {
+        time::timeout(FILE_IDLE, async {
+            loop {
+                match self.submit(frame.clone(), None).await {
+                    Err(QUEUE_FULL) => time::sleep(TEXT_INTERVAL).await,
+                    result => return result,
+                }
+            }
+        })
+        .await
+        .map_err(|_| "File transfer stopped making progress")?
+    }
+
+    pub async fn abort_file(&self, id: &str) {
+        let _ = time::timeout(
+            Duration::from_secs(1),
+            self.submit_file_frame(TextFrame::FileAbort { id: id.into() }),
+        )
+        .await;
+    }
+
+    pub async fn send_attachment(
+        &self,
+        file: &DirectAttachment,
+        mut progress: impl FnMut(usize),
+    ) -> FileAttempt {
+        let (receipt, mut confirmed) = oneshot::channel();
+        let start = self.submit(TextFrame::FileStart(file.offer.clone()), Some(receipt));
+        if !matches!(time::timeout(FILE_IDLE, start).await, Ok(Ok(()))) {
+            self.abort_file(&file.offer.id).await;
+            return FileAttempt::NotStarted;
+        }
+        let transfer = async {
+            let mut offset = 0;
+            for bytes in file.bytes.chunks(CHUNK_BYTES) {
+                self.submit_file_frame(TextFrame::FileData(FileChunk::new(
+                    &file.offer.id,
+                    offset,
+                    bytes,
+                )))
+                .await?;
+                offset += bytes.len();
+                progress(offset);
+            }
+            Ok::<(), &'static str>(())
+        };
+        let result = tokio::select! {
+            result = &mut confirmed => result.is_ok(),
+            result = transfer => result.is_ok() && matches!(time::timeout(FILE_IDLE, confirmed).await, Ok(Ok(()))),
+        };
+        if result {
+            FileAttempt::Confirmed
+        } else {
+            self.abort_file(&file.offer.id).await;
+            FileAttempt::Interrupted
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FileAttempt {
+    NotStarted,
+    Interrupted,
+    Confirmed,
 }
 
 /// Try each route at most once, looking up currently ready routes before
@@ -431,6 +568,7 @@ impl DirectSessions {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             availability_changed: Arc::new(availability_changed),
+            incoming_files: Arc::new(Semaphore::new(2)),
         }
     }
 
@@ -499,9 +637,10 @@ impl DirectSessions {
         }
         let registry = Arc::downgrade(&self.sessions);
         let (outgoing, receiver) = mpsc::channel(4);
-        let ready = Arc::new(AtomicBool::new(false));
+        let ready = Arc::new(SessionReady::default());
         let task_ready = ready.clone();
         let availability_changed = self.availability_changed.clone();
+        let incoming_files = self.incoming_files.clone();
         p2p_debug!("[p2p direct] peer={peer} session=connecting");
         let task = tokio::spawn(async move {
             let _reason = transport
@@ -509,6 +648,7 @@ impl DirectSessions {
                     peer,
                     receiver,
                     &task_ready,
+                    &incoming_files,
                     &*availability_changed,
                     on_frame,
                 )
@@ -520,7 +660,7 @@ impl DirectSessions {
                     .is_some_and(|session| session.task.id() == task::id())
                 {
                     sessions.remove(&key);
-                    set_ready(&task_ready, false, &*availability_changed);
+                    set_ready(&task_ready.text, false, &*availability_changed);
                     p2p_debug!("[p2p direct] peer={peer} session=closed reason={_reason}");
                 }
             }
@@ -541,6 +681,14 @@ impl DirectSessions {
     }
 
     pub async fn message_senders(&self, peer: i64) -> Vec<(DirectRoute, DirectSender)> {
+        self.ready_senders(peer, false).await
+    }
+
+    pub async fn file_senders(&self, peer: i64) -> Vec<(DirectRoute, DirectSender)> {
+        self.ready_senders(peer, true).await
+    }
+
+    async fn ready_senders(&self, peer: i64, file: bool) -> Vec<(DirectRoute, DirectSender)> {
         let sessions = self.sessions.lock().await;
         ROUTE_PREFERENCE
             .iter()
@@ -548,7 +696,9 @@ impl DirectSessions {
             .filter_map(|route| {
                 sessions
                     .get(&(peer, route))
-                    .filter(|session| session.is_ready())
+                    .filter(|session| {
+                        session.is_ready() && (!file || session.ready.files.load(Ordering::Relaxed))
+                    })
                     .map(|session| (route, session.outgoing.clone()))
             })
             .collect()
@@ -619,6 +769,7 @@ mod tests {
 
     use super::*;
     use crate::db::{Database, DeliveryRoute, LocalMsg};
+    use crate::p2p::AttachmentKind;
     use crate::util::random_id;
 
     async fn transport_pair(route: DirectRoute) -> (DirectTransport, DirectTransport) {
@@ -646,6 +797,124 @@ mod tests {
                 route,
             ),
         )
+    }
+
+    #[tokio::test]
+    async fn encrypted_lan_attachments_deliver_offline_and_deduplicate_retries() {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+
+        async fn receive(db: Database, peer: i64, frame: TextFrame) -> bool {
+            match frame {
+                TextFrame::FileReceived(file) => {
+                    let mut row = LocalMsg::new_text(
+                        file.offer.id.clone(),
+                        file.offer.ts,
+                        "in",
+                        file.payload(),
+                    );
+                    row.kind = file.offer.kind.as_str().into();
+                    row.delivery_route = Some(DeliveryRoute::Lan);
+                    db.store_direct_message(peer, &row).await.is_ok()
+                }
+                TextFrame::Receipt { id } => db
+                    .confirm_direct_delivery(peer, &id, DeliveryRoute::Lan)
+                    .await
+                    .is_ok(),
+                _ => false,
+            }
+        }
+
+        async fn file_sender(sessions: &DirectSessions, peer: i64) -> DirectSender {
+            loop {
+                if let Some((DirectRoute::Lan, sender)) =
+                    sessions.file_senders(peer).await.into_iter().next()
+                {
+                    return sender;
+                }
+                time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        let alice = DirectSessions::default();
+        let bob = DirectSessions::default();
+        let alice_db = Database::open(Path::new(":memory:")).unwrap();
+        let bob_db = Database::open(Path::new(":memory:")).unwrap();
+        let alice_store = alice_db.clone();
+        let bob_store = bob_db.clone();
+        let (left, right) = transport_pair(DirectRoute::Lan).await;
+        tokio::join!(
+            alice.start(20, left, move |frame| receive(
+                alice_store.clone(),
+                20,
+                frame
+            )),
+            bob.start(10, right, move |frame| receive(
+                bob_store.clone(),
+                10,
+                frame
+            )),
+        );
+
+        time::timeout(Duration::from_secs(15), async {
+            let (left, right) = tokio::join!(file_sender(&alice, 20), file_sender(&bob, 10));
+            let bytes: Vec<_> = (0..3 * CHUNK_BYTES + 19).map(|index| (index % 211) as u8).collect();
+            for (sender, outgoing, to, incoming, from, sample) in [
+                (left, &alice_db, 20, &bob_db, 10, bytes.as_slice()),
+                (right, &bob_db, 10, &alice_db, 20, &[][..]),
+            ] {
+                let id = random_id();
+                let payload = serde_json::json!({
+                    "name": "tochat-sample.bin",
+                    "data": format!("data:application/octet-stream;base64,{}", STANDARD.encode(sample)),
+                })
+                .to_string();
+                let file = DirectAttachment::from_payload(id.clone(), 1, AttachmentKind::File, &payload)
+                    .unwrap();
+                let mut row = LocalMsg::new_text(id.clone(), 1, "out", payload);
+                row.kind = "file".into();
+                row.direct_pending = true;
+                assert!(outgoing.store_direct_message(to, &row).await.unwrap());
+                if sample.len() > CHUNK_BYTES {
+                    sender
+                        .submit_file_frame(TextFrame::FileStart(file.offer.clone()))
+                        .await
+                        .unwrap();
+                    sender
+                        .submit_file_frame(TextFrame::FileData(FileChunk::new(
+                            &id,
+                            0,
+                            &sample[..CHUNK_BYTES],
+                        )))
+                        .await
+                        .unwrap();
+                    sender.abort_file(&id).await;
+                }
+                for _ in 0..2 {
+                    let mut queued = 0;
+                    assert_eq!(
+                        sender.send_attachment(&file, |sent| queued = sent).await,
+                        FileAttempt::Confirmed,
+                    );
+                    assert_eq!(queued, sample.len());
+                    let saved = outgoing.get_message(to, &id).await.unwrap();
+                    assert_eq!(saved.delivery_route, Some(DeliveryRoute::Lan));
+                    assert!(!saved.direct_pending);
+                }
+                let saved: Vec<_> = incoming
+                    .get_messages(from, None, None)
+                    .await
+                    .into_iter()
+                    .filter(|message| message.direction == "in")
+                    .collect();
+                assert_eq!(saved.len(), 1);
+                assert_eq!(saved[0].id, id);
+                assert_eq!(saved[0].kind, "file");
+                assert_eq!(saved[0].delivery_route, Some(DeliveryRoute::Lan));
+                assert_eq!(crate::util::decode_payload_bytes(&saved[0].payload).unwrap(), sample);
+            }
+        })
+        .await
+        .expect("encrypted attachments and delivery receipts without a server");
     }
 
     #[tokio::test]
@@ -710,11 +979,11 @@ mod tests {
                         .await
                         .is_ok()
                 }
-                TextFrame::Test { .. } => return false,
+                _ => return false,
             };
             let mut row = LocalMsg::new_text(message.id, message.ts, "in", message.text);
             row.delivery_route = Some(DeliveryRoute::Internet);
-            match db.store_direct_text(peer, &row).await {
+            match db.store_direct_message(peer, &row).await {
                 Ok(inserted) => {
                     if inserted {
                         events.send(row.id).unwrap();
@@ -776,7 +1045,7 @@ mod tests {
                 let mut local =
                     LocalMsg::new_text(message.id.clone(), message.ts, "out", message.text.clone());
                 local.direct_pending = true;
-                assert!(db.store_direct_text(peer, &local).await.unwrap());
+                assert!(db.store_direct_message(peer, &local).await.unwrap());
             }
             let (to_bob, to_alice) = tokio::join!(
                 alice_sender.queue_message(alice_message.clone()),
@@ -1055,7 +1324,7 @@ mod tests {
                         let mut row =
                             LocalMsg::new_text(message.id, message.ts, "in", message.text);
                         row.delivery_route = Some(route);
-                        let inserted = db.store_direct_text(10, &row).await.unwrap();
+                        let inserted = db.store_direct_message(10, &row).await.unwrap();
                         events.send((route, row.id, inserted)).unwrap();
                     }
                     // The LAN peer stores the message but never sends its receipt.
@@ -1078,7 +1347,7 @@ mod tests {
         let id = random_id();
         let mut row = LocalMsg::new_text(id.clone(), 42, "out", "changing network".into());
         row.direct_pending = true;
-        assert!(alice_db.store_direct_text(20, &row).await.unwrap());
+        assert!(alice_db.store_direct_message(20, &row).await.unwrap());
         let wire = DirectMessage {
             id: row.id,
             ts: row.ts,

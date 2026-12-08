@@ -318,19 +318,24 @@ impl Database {
 
     /// Returns true only for the first successful insert. Retries must not
     /// undo edits, deletions, or read state on a message already in history.
-    pub async fn store_direct_text(&self, peer: i64, message: &LocalMsg) -> Result<bool, String> {
+    pub async fn store_direct_message(
+        &self,
+        peer: i64,
+        message: &LocalMsg,
+    ) -> Result<bool, String> {
         let conn = self.conn.lock().await;
         let inserted = conn
             .execute(
                 "INSERT INTO messages
                  (peer_id, id, direction, ts, edit_ts, kind, payload, plaintext, read, direct_pending, delivery_route)
-                 VALUES (?1, ?2, ?3, ?4, ?4, 'text', ?5, 1, 0, ?6, ?7)
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, 1, 0, ?7, ?8)
                  ON CONFLICT(peer_id, id) DO NOTHING",
                 params![
                     peer,
                     message.id,
                     message.direction,
                     message.ts,
+                    message.kind,
                     message.payload,
                     message.direct_pending,
                     message.delivery_route.map(DeliveryRoute::as_str),
@@ -343,8 +348,14 @@ impl Database {
         let same_message = conn
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM messages
-                 WHERE peer_id = ?1 AND id = ?2 AND direction = ?3 AND ts = ?4 AND kind = 'text')",
-                params![peer, message.id, message.direction, message.ts],
+                 WHERE peer_id = ?1 AND id = ?2 AND direction = ?3 AND ts = ?4 AND kind = ?5)",
+                params![
+                    peer,
+                    message.id,
+                    message.direction,
+                    message.ts,
+                    message.kind
+                ],
                 |row| row.get::<_, bool>(0),
             )
             .map_err(|error| error.to_string())?;
@@ -428,14 +439,14 @@ impl Database {
         .map(|changed| changed != 0)
     }
 
-    pub async fn discard_unsent_text(&self, peer: i64, message: &LocalMsg) {
+    pub async fn discard_unsent_message(&self, peer: i64, message: &LocalMsg) {
         let conn = self.conn.lock().await;
         let _ = conn.execute(
             "DELETE FROM messages
              WHERE peer_id = ?1 AND id = ?2 AND direction = 'out' AND ts = ?3
-             AND edit_ts = ?3 AND kind = 'text' AND payload = ?4 AND read = 0
+             AND edit_ts = ?3 AND kind = ?4 AND payload = ?5 AND read = 0
              AND direct_pending = 1 AND delivery_route IS NULL",
-            params![peer, message.id, message.ts, message.payload],
+            params![peer, message.id, message.ts, message.kind, message.payload],
         );
     }
 
@@ -685,7 +696,7 @@ mod tests {
         let db = Database::open(Path::new(":memory:")).unwrap();
         let mut message = LocalMsg::new_text("message-id".into(), 100, "in", "original".into());
         message.delivery_route = Some(DeliveryRoute::Lan);
-        assert!(db.store_direct_text(7, &message).await.unwrap());
+        assert!(db.store_direct_message(7, &message).await.unwrap());
         message.delivery_route = Some(DeliveryRoute::Server);
         assert!(db.store_relay_message(7, &message).await.unwrap().is_none());
         message.payload = "edited".into();
@@ -725,7 +736,7 @@ mod tests {
         let mut relayed = unsent.clone();
         relayed.id = "relayed".into();
         for message in [&unsent, &acknowledged, &relayed] {
-            assert!(db.store_direct_text(7, message).await.unwrap());
+            assert!(db.store_direct_message(7, message).await.unwrap());
         }
         assert!(db
             .confirm_direct_delivery(7, &acknowledged.id, DeliveryRoute::Lan)
@@ -734,7 +745,7 @@ mod tests {
         db.mark_server_queued(7, &relayed.id, false).await.unwrap();
 
         for message in [&unsent, &acknowledged, &relayed] {
-            db.discard_unsent_text(7, message).await;
+            db.discard_unsent_message(7, message).await;
         }
         assert!(db.get_message(7, &unsent.id).await.is_none());
         assert!(db.get_message(7, &acknowledged.id).await.is_some());
@@ -746,9 +757,9 @@ mod tests {
         let (db, path) = temp_db("delivery_route");
         let mut message = LocalMsg::new_text("pending-id".into(), 100, "out", "original".into());
         message.direct_pending = true;
-        assert!(db.store_direct_text(7, &message).await.unwrap());
+        assert!(db.store_direct_message(7, &message).await.unwrap());
         let ordinary = LocalMsg::new_text("legacy-id".into(), 200, "out", "legacy".into());
-        assert!(db.store_direct_text(7, &ordinary).await.unwrap());
+        assert!(db.store_direct_message(7, &ordinary).await.unwrap());
         // Emulate a database from a build that predates route metadata.
         db.conn
             .lock()

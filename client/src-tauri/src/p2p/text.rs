@@ -5,6 +5,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use kcp::Kcp;
 use serde::{Deserialize, Serialize};
 
+use super::attachment::{DirectAttachment, FileChunk, FileOffer};
 use super::{random_nonce, secure::PacketCipher, Nonce};
 
 const PREFIX: &[u8; 4] = b"TCT2";
@@ -24,6 +25,8 @@ const MAX_CHAT_TEXT_BYTES: usize = 8 * 1024;
 const MAX_FRAME_BYTES: usize = 6 * MAX_CHAT_TEXT_BYTES + 128;
 const MAX_DATA_SEGMENTS: usize = 64;
 const MAX_TOTAL_SEGMENTS: usize = 128;
+const MAX_FILE_SEGMENTS: usize = 48;
+pub(super) const QUEUE_FULL: &str = "The direct text queue is full";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DirectMessage {
@@ -42,16 +45,31 @@ impl DirectMessage {
     }
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     id.len() == 24 && STANDARD.decode(id).is_ok_and(|bytes| bytes.len() == 16)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TextFrame {
-    Test { text: String },
+    Test {
+        text: String,
+    },
     Message(DirectMessage),
-    Receipt { id: String },
+    Receipt {
+        id: String,
+    },
+    FileSupport,
+    FileStart(FileOffer),
+    FileData(FileChunk),
+    FileAbort {
+        id: String,
+    },
+    FileRejected {
+        id: String,
+    },
+    #[serde(skip)]
+    FileReceived(DirectAttachment),
 }
 
 impl TextFrame {
@@ -59,7 +77,13 @@ impl TextFrame {
         match self {
             Self::Test { text } => !text.is_empty() && text.len() <= MAX_TEST_TEXT_BYTES,
             Self::Message(message) => message.is_valid(),
-            Self::Receipt { id } => valid_id(id),
+            Self::Receipt { id } | Self::FileAbort { id } | Self::FileRejected { id } => {
+                valid_id(id)
+            }
+            Self::FileSupport => true,
+            Self::FileStart(offer) => offer.is_valid(),
+            Self::FileData(chunk) => chunk.is_valid(),
+            Self::FileReceived(_) => false,
         }
     }
 }
@@ -122,14 +146,14 @@ impl TextChannel {
             return Err("Invalid direct text message");
         }
         let payload = serde_json::to_vec(frame).map_err(|_| "Could not encode direct text")?;
-        // Leave capacity for receipts even when several outgoing messages are queued.
-        let limit = if matches!(frame, TextFrame::Receipt { .. }) {
-            MAX_TOTAL_SEGMENTS
-        } else {
-            MAX_DATA_SEGMENTS
+        // Bulk data must leave space for chat messages and control frames.
+        let limit = match frame {
+            TextFrame::FileData(_) => MAX_FILE_SEGMENTS,
+            TextFrame::Message(_) | TextFrame::Test { .. } => MAX_DATA_SEGMENTS,
+            _ => MAX_TOTAL_SEGMENTS,
         };
         if self.kcp.wait_snd() + payload.len().div_ceil(self.kcp.mss()) > limit {
-            return Err("The direct text queue is full");
+            return Err(QUEUE_FULL);
         }
         self.kcp
             .send(&payload)

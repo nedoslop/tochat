@@ -72,9 +72,9 @@ and send new text in both directions.
 
 ## Route priority
 
-For new chat text up to 8 KiB, the client tries a ready LAN session, a ready
-direct Internet session, a configured TURN session, and then the ToChat
-WebSocket relay. Each attempt
+For new chat text up to 8 KiB and supported attachments, the client tries a
+ready LAN session, a ready direct Internet session, a ready TURN session, and
+then the ToChat WebSocket relay. Each attempt
 uses the same message ID. The chat history shows **Direct LAN**,
 **Direct Internet**, or **TURN relay** when the peer confirms delivery. Incoming messages retain the
 route on which the client first received them. **Server · Queued** means
@@ -184,9 +184,31 @@ ports, and a shared SHA-256 fingerprint of the message ID, timestamp and text.
 `queued` means KCP accepted the message. `delivered` means the sender received
 confirmation from the other client. These lines appear for direct chat text.
 
-Text above 8 KiB, edits, deletions, and attachments use WebSocket. If a
+Text above 8 KiB, edits, and deletions use WebSocket. If a
 message was queued on a direct route and none of the routes confirms
 delivery, it stays in local history for retry.
+
+## Send attachments over P2P
+
+Updated clients can send files and audio up to 16 MiB and images up to 8 MiB
+over the same encrypted session. Attach a file in the normal chat composer.
+The progress bar shows the route and how much has been queued. The recipient
+verifies the file against its SHA-256 digest and stores it in local history
+before sending the delivery receipt. The message then shows its delivery route.
+
+With no ready route that supports attachments, the client uses WebSocket if
+connected. This also covers older clients. If an active transfer fails, the
+client can retry on another ready route with the same message ID. A retry sends
+the file from the beginning. When delivery cannot be confirmed, use **Retry
+delivery** on the message in local history. Use **Cancel** while the file is
+still being queued.
+
+To test offline delivery, open the same keyed chat on both updated clients
+and wait for **Direct LAN**. Stop the separate test ToChat server, attach a
+file on each device, and download the received copies. Check the **Direct
+LAN** label, compare SHA-256 checksums, and verify one history entry per file.
+Repeat with **Direct Internet** and **TURN relay**, leaving coturn running
+during the TURN test.
 
 ## Direct test text on LAN
 
@@ -267,7 +289,7 @@ discovery, promotion from Internet P2P to LAN, fallback when the LAN session
 closes, delivery receipts, and message-route history. Use the two-device
 scenarios above to verify physical network changes and the desktop app.
 
-## Test encrypted text over TURN
+## Test encrypted chat over TURN
 
 The standalone test opens two TURN allocations, checks that invalid credentials
 are rejected, and sends encrypted text and delivery receipts through coturn.
@@ -354,11 +376,12 @@ PY
 
 TOCHAT_TEST_TURN_CREDENTIALS="$turn_creds" \
   cargo test --locked --manifest-path client/core-tests/Cargo.toml \
-  encrypted_text_over_coturn -- --ignored --nocapture
+  encrypted_chat_over_coturn -- --ignored --nocapture
 ```
 
-Both clients should log `text=ready route=turn` and
-`message=delivered transport=udp`. Inspect the listener with
+The test checks text and file delivery with receipts in both directions.
+Development builds log `text=ready route=turn` and
+`message=delivered transport=udp` for text. Inspect the listener with
 `journalctl -u tochat-turn-test` on the VPS. Stop it early with
 `systemctl stop tochat-turn-test` when the test window is over.
 
@@ -575,5 +598,7 @@ and manual connection-check result.
 
 Build each desktop package with `cargo tauri build` from the `client` directory.
 Repeat the two-device LAN, direct Internet, and TURN checks with the packaged
-clients. Check text delivery after stopping the separate test ToChat and
-confirm that reconnect and sign-out still work.
+clients. Check text and file delivery after stopping the separate test ToChat.
+Verify automatic reconnect after a network change, LAN preference after
+returning to Wi-Fi, Pending refresh, and sign-out. Test an older client against
+the new build, including an attachment over WebSocket.

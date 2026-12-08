@@ -50,6 +50,7 @@ pub fn run() {
             commands::send_message,
             commands::retry_text_message,
             commands::send_media,
+            commands::cancel_file_transfer,
             commands::edit_message,
             commands::delete_message,
             commands::pull_history,

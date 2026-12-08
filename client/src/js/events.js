@@ -105,6 +105,43 @@ async function refreshDirectPeers() {
 }
 
 export async function setupEvents() {
+  const transfer = document.getElementById("file-transfer");
+  const transferLabel = document.getElementById("file-transfer-label");
+  const transferProgress = document.getElementById("file-transfer-progress");
+  const cancelTransfer = document.getElementById("cancel-file-transfer-btn");
+  cancelTransfer.addEventListener("click", async () => {
+    const id = transfer.dataset.id;
+    cancelTransfer.disabled = true;
+    try {
+      await invoke("cancel_file_transfer", { id });
+    } catch (e) {
+      if (transfer.dataset.id === id) cancelTransfer.disabled = false;
+      toast("Cancel error: " + e);
+    }
+  });
+  await listen("file-transfer-progress", ({ payload }) => {
+    if (state.sessionId !== payload.session_id) return;
+    if (transfer.dataset.id !== payload.id || transfer.dataset.route !== payload.route) {
+      transfer.dataset.id = payload.id;
+      transfer.dataset.route = payload.route;
+      cancelTransfer.disabled = false;
+    }
+    const route = { lan: "LAN", internet: "Internet P2P", turn: "TURN" }[payload.route]
+      || payload.route;
+    const waiting = payload.sent === payload.total;
+    if (waiting) cancelTransfer.disabled = true;
+    transferLabel.textContent = waiting
+      ? `${payload.name} · ${route} · Waiting for delivery confirmation`
+      : `${payload.name} · ${route}`;
+    transferProgress.max = Math.max(1, payload.total);
+    transferProgress.value = waiting ? transferProgress.max : payload.sent;
+    transfer.hidden = false;
+  });
+  await listen("file-transfer-ended", ({ payload }) => {
+    if (state.sessionId !== payload.session_id || transfer.dataset.id !== payload.id) return;
+    transfer.hidden = true;
+    delete transfer.dataset.id;
+  });
   await listen("direct-test-text", ({ payload }) => {
     if (state.currentPeer === payload.peer && !state.blocked.has(payload.peer)) {
       toast("Direct test text: " + payload.text, 10000);
