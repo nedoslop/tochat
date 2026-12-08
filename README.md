@@ -226,11 +226,16 @@ session remains the preferred route for new text. Older clients and
 connections without a ready direct session use WebSocket for new messages.
 Confirmed direct messages remain in local history and are skipped for retry.
 
-An outgoing message with an unconfirmed direct delivery retains its original
-ID. Choose **Retry delivery** (↻) on that message. A ready direct session can
-confirm it after storage. Otherwise the same ID is queued for WebSocket
-relay and remains unconfirmed. Updated receivers keep a single history row
-and preserve later edits when receiving a duplicate.
+After an unconfirmed direct attempt, ToChat checks the routes that are ready
+at that moment, including a route that appeared while it was waiting for a
+receipt. It tries each direct route once per send or retry, in priority order,
+then falls back to WebSocket if connected. Each attempt uses the same message
+ID and timestamp.
+
+Choose **Retry delivery** (↻) on an unconfirmed message to try again. A direct
+receipt confirms that the peer stored the message. A WebSocket queue entry
+remains unconfirmed. Updated receivers keep a single history row and preserve
+later edits when receiving a duplicate.
 
 To test a network change, leave a draft in the open chat, disconnect Wi-Fi,
 and reconnect through a mobile hotspot. The client checks the outgoing route

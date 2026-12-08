@@ -22,6 +22,7 @@ const PONG: u8 = 4;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(12);
 const TEXT_INTERVAL: Duration = Duration::from_millis(50);
+const RECEIPT_TIMEOUT: Duration = Duration::from_secs(6);
 
 struct SendText {
     frame: TextFrame,
@@ -398,6 +399,31 @@ impl DirectSender {
             .ok()?;
         Some(confirmed)
     }
+}
+
+/// Try each route at most once, looking up currently ready routes before
+/// every attempt. Returns whether any route accepted the message.
+pub async fn send_direct_text<F>(message: DirectMessage, ready_routes: impl Fn() -> F) -> bool
+where
+    F: Future<Output = Vec<(DirectRoute, DirectSender)>>,
+{
+    let mut attempted = false;
+    let mut tried = HashSet::new();
+    while let Some((route, sender)) = ready_routes()
+        .await
+        .into_iter()
+        .find(|(route, _)| !tried.contains(route))
+    {
+        tried.insert(route);
+        let Some(receipt) = sender.queue_message(message.clone()).await else {
+            continue;
+        };
+        attempted = true;
+        if matches!(time::timeout(RECEIPT_TIMEOUT, receipt).await, Ok(Ok(()))) {
+            break;
+        }
+    }
+    attempted
 }
 
 impl DirectSessions {
@@ -998,6 +1024,109 @@ mod tests {
         .await
         .unwrap();
         assert!(!alice.can_probe(20, DirectRoute::Internet).await);
+    }
+
+    #[tokio::test]
+    async fn an_in_flight_message_tries_a_route_that_became_ready_after_send() {
+        async fn wait_until_ready(sessions: &DirectSessions, peer: i64, route: DirectRoute) {
+            while !sessions
+                .message_senders(peer)
+                .await
+                .iter()
+                .any(|(ready, _)| *ready == route)
+            {
+                time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        let alice = DirectSessions::default();
+        let bob = DirectSessions::default();
+        let alice_db = Database::open(Path::new(":memory:")).unwrap();
+        let bob_db = Database::open(Path::new(":memory:")).unwrap();
+        let (events, mut received) = mpsc::unbounded_channel();
+        let receiver = |route| {
+            let db = bob_db.clone();
+            let events = events.clone();
+            move |frame| {
+                let db = db.clone();
+                let events = events.clone();
+                async move {
+                    if let TextFrame::Message(message) = frame {
+                        let mut row =
+                            LocalMsg::new_text(message.id, message.ts, "in", message.text);
+                        row.delivery_route = Some(route);
+                        let inserted = db.store_direct_text(10, &row).await.unwrap();
+                        events.send((route, row.id, inserted)).unwrap();
+                    }
+                    // The LAN peer stores the message but never sends its receipt.
+                    route == DeliveryRoute::Internet
+                }
+            }
+        };
+        let confirmation = |route| {
+            let db = alice_db.clone();
+            move |frame| {
+                let db = db.clone();
+                async move {
+                    if let TextFrame::Receipt { id } = frame {
+                        return db.confirm_direct_delivery(20, &id, route).await.unwrap();
+                    }
+                    false
+                }
+            }
+        };
+        let id = random_id();
+        let mut row = LocalMsg::new_text(id.clone(), 42, "out", "changing network".into());
+        row.direct_pending = true;
+        assert!(alice_db.store_direct_text(20, &row).await.unwrap());
+        let wire = DirectMessage {
+            id: row.id,
+            ts: row.ts,
+            text: row.payload,
+        };
+
+        time::timeout(Duration::from_secs(22), async {
+            let (left, right) = transport_pair(DirectRoute::Lan).await;
+            tokio::join!(
+                alice.start(20, left, confirmation(DeliveryRoute::Lan)),
+                bob.start(10, right, receiver(DeliveryRoute::Lan)),
+            );
+            wait_until_ready(&alice, 20, DirectRoute::Lan).await;
+            wait_until_ready(&bob, 10, DirectRoute::Lan).await;
+
+            let (attempted, ()) = tokio::join!(
+                send_direct_text(wire, || alice.message_senders(20)),
+                async {
+                    assert_eq!(
+                        received.recv().await,
+                        Some((DeliveryRoute::Lan, id.clone(), true))
+                    );
+                    let (left, right) = transport_pair(DirectRoute::Internet).await;
+                    tokio::join!(
+                        alice.start(20, left, confirmation(DeliveryRoute::Internet)),
+                        bob.start(10, right, receiver(DeliveryRoute::Internet)),
+                    );
+                    wait_until_ready(&alice, 20, DirectRoute::Internet).await;
+                    assert_eq!(alice.ready_peers().await, vec![(20, DirectRoute::Lan)]);
+                    assert_eq!(
+                        received.recv().await,
+                        Some((DeliveryRoute::Internet, id.clone(), false))
+                    );
+                },
+            );
+            assert!(attempted);
+        })
+        .await
+        .unwrap();
+        let outbound = alice_db.get_message(20, &id).await.unwrap();
+        assert_eq!(outbound.delivery_route, Some(DeliveryRoute::Internet));
+        assert!(!outbound.direct_pending);
+        let inbound = bob_db.get_messages(10, None, None).await;
+        assert_eq!(inbound.len(), 1);
+        assert_eq!(inbound[0].id, id);
+        assert_eq!(inbound[0].ts, 42);
+        assert_eq!(inbound[0].delivery_route, Some(DeliveryRoute::Lan));
+        assert!(received.try_recv().is_err());
     }
 
     #[tokio::test]

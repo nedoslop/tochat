@@ -433,7 +433,8 @@ impl Database {
         let _ = conn.execute(
             "DELETE FROM messages
              WHERE peer_id = ?1 AND id = ?2 AND direction = 'out' AND ts = ?3
-             AND edit_ts = ?3 AND kind = 'text' AND payload = ?4 AND read = 0",
+             AND edit_ts = ?3 AND kind = 'text' AND payload = ?4 AND read = 0
+             AND direct_pending = 1 AND delivery_route IS NULL",
             params![peer, message.id, message.ts, message.payload],
         );
     }
@@ -712,6 +713,32 @@ mod tests {
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].payload, "edited");
         assert_eq!(history[0].delivery_route, Some(DeliveryRoute::Lan));
+    }
+
+    #[tokio::test]
+    async fn discarding_an_unsent_message_preserves_acknowledged_and_relayed_messages() {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        let mut unsent = LocalMsg::new_text("unsent".into(), 100, "out", "text".into());
+        unsent.direct_pending = true;
+        let mut acknowledged = unsent.clone();
+        acknowledged.id = "acknowledged".into();
+        let mut relayed = unsent.clone();
+        relayed.id = "relayed".into();
+        for message in [&unsent, &acknowledged, &relayed] {
+            assert!(db.store_direct_text(7, message).await.unwrap());
+        }
+        assert!(db
+            .confirm_direct_delivery(7, &acknowledged.id, DeliveryRoute::Lan)
+            .await
+            .unwrap());
+        db.mark_server_queued(7, &relayed.id, false).await.unwrap();
+
+        for message in [&unsent, &acknowledged, &relayed] {
+            db.discard_unsent_text(7, message).await;
+        }
+        assert!(db.get_message(7, &unsent.id).await.is_none());
+        assert!(db.get_message(7, &acknowledged.id).await.is_some());
+        assert!(db.get_message(7, &relayed.id).await.is_some());
     }
 
     #[tokio::test]

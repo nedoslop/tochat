@@ -10,8 +10,8 @@ use tokio::sync::{mpsc, oneshot};
 use crate::crypto::{decode_psk, validate_secret, EncryptionConfig, EncryptionMethod};
 use crate::db::{Database, DeliveryRoute, LocalMsg};
 use crate::p2p::{
-    check_connection, p2p_debug, DirectMessage, DirectRoute, DirectSender, LanProbe, PeerSignal,
-    ProbeNetwork, SecureLanProbe, TextFrame,
+    check_connection, p2p_debug, send_direct_text, DirectMessage, DirectRoute, LanProbe,
+    PeerSignal, ProbeNetwork, SecureLanProbe, TextFrame,
 };
 use crate::protocol::{ClientMsg, MessageKind, P2pSignal, UserStatus};
 use crate::state::{read_theme, theme_path, user_db_path, AppState};
@@ -604,8 +604,7 @@ pub async fn send_message(
 ) -> Result<TextSendResult, String> {
     if to > 0 && DirectMessage::supports(&text) {
         let lifecycle = state.login_lifecycle.lock().await;
-        let senders = state.direct_sessions.message_senders(to).await;
-        if !senders.is_empty() {
+        if state.direct_sessions.has_ready_session(to).await {
             let login_id = *state.login_id.borrow();
             let db = state.active_db().await?;
             let mut message = LocalMsg::new_text(random_id(), now_ms(), "out", text);
@@ -614,7 +613,7 @@ pub async fn send_message(
                 return Err("Message ID conflicts with existing history".into());
             }
             drop(lifecycle);
-            return send_saved_text(&state, &db, login_id, to, message, senders, false).await;
+            return send_saved_text(&state, &db, login_id, to, message, false).await;
         }
     }
     let message = send_media(to, "text".into(), text, state).await?;
@@ -645,9 +644,8 @@ pub async fn retry_text_message(
                 && DirectMessage::supports(&message.payload)
         })
         .ok_or("This message has no pending direct delivery")?;
-    let senders = state.direct_sessions.message_senders(peer).await;
     drop(lifecycle);
-    send_saved_text(&state, &db, login_id, peer, message, senders, true).await
+    send_saved_text(&state, &db, login_id, peer, message, true).await
 }
 
 async fn send_saved_text(
@@ -656,64 +654,75 @@ async fn send_saved_text(
     login_id: u64,
     peer: i64,
     message: LocalMsg,
-    senders: Vec<(DirectRoute, DirectSender)>,
     retry: bool,
 ) -> Result<TextSendResult, String> {
-    let mut attempted = false;
-    for (_, sender) in senders {
-        let wire = DirectMessage {
-            id: message.id.clone(),
-            ts: message.ts,
-            text: message.payload.clone(),
-        };
-        let Some(receipt) = sender.queue_message(wire).await else {
-            continue;
-        };
-        attempted = true;
-        if matches!(
-            tokio::time::timeout(Duration::from_secs(6), receipt).await,
-            Ok(Ok(()))
-        ) {
-            break;
+    let wire = DirectMessage {
+        id: message.id.clone(),
+        ts: message.ts,
+        text: message.payload.clone(),
+    };
+    let attempted = send_direct_text(wire, || async {
+        // A new connection can replace the sender between attempts. Select
+        // it under the same lock that clears old routes when accounts change.
+        let _lifecycle = state.login_lifecycle.lock().await;
+        let blocked = state.lan_discovery.lock().await.blocked.contains(&peer);
+        if *state.login_id.borrow() != login_id
+            || blocked
+            || !db
+                .get_message(peer, &message.id)
+                .await
+                .is_some_and(|latest| is_pending_version(&latest, &message))
+        {
+            return Vec::new();
         }
-    }
+        state.direct_sessions.message_senders(peer).await
+    })
+    .await;
 
+    let _lifecycle = state.login_lifecycle.lock().await;
     let latest = db
         .get_message(peer, &message.id)
         .await
-        .unwrap_or_else(|| message.clone());
-    let direct_delivery = if latest
+        .ok_or("This message is no longer in history")?;
+    let confirmed = latest
         .delivery_route
-        .is_some_and(DeliveryRoute::has_peer_receipt)
-    {
-        DirectDelivery::Confirmed
+        .is_some_and(DeliveryRoute::has_peer_receipt);
+    if confirmed || !is_pending_version(&latest, &message) {
+        return Ok(TextSendResult {
+            message: latest,
+            direct_delivery: confirmed.then_some(DirectDelivery::Confirmed),
+        });
+    }
+
+    // Preserve the message ID and timestamp across routes. A late copy or
+    // receipt can race this fallback, so the receiver deduplicates by ID.
+    let relayed = if *state.login_id.borrow() != login_id {
+        Err("Login changed while sending the message".into())
+    } else if state.lan_discovery.lock().await.blocked.contains(&peer) {
+        Err("This contact is blocked".into())
     } else {
-        // Preserve the message ID and timestamp across routes. A late copy or
-        // receipt can race this fallback, so the receiver deduplicates by ID.
-        let _lifecycle = state.login_lifecycle.lock().await;
-        let relayed = if *state.login_id.borrow() != login_id {
-            Err("Login changed while sending the message".into())
-        } else {
-            relay_saved_text(state, peer, &message).await
-        };
-        match relayed {
-            Ok(()) => {
-                let _ = db
-                    .mark_server_queued(peer, &message.id, !attempted && !retry)
-                    .await;
-                DirectDelivery::Relayed
+        relay_saved_text(state, peer, &message).await
+    };
+    let direct_delivery = match relayed {
+        Ok(()) => {
+            let _ = db
+                .mark_server_queued(peer, &message.id, !attempted && !retry)
+                .await;
+            DirectDelivery::Relayed
+        }
+        Err(_) if attempted => DirectDelivery::Unconfirmed,
+        Err(error) => {
+            if !retry {
+                db.discard_unsent_text(peer, &message).await;
             }
-            Err(_) if attempted => DirectDelivery::Unconfirmed,
-            Err(error) => {
-                if !retry {
-                    db.discard_unsent_text(peer, &message).await;
-                }
-                return Err(error);
-            }
+            return Err(error);
         }
     };
 
-    let message = db.get_message(peer, &message.id).await.unwrap_or(message);
+    let message = db
+        .get_message(peer, &message.id)
+        .await
+        .ok_or("This message is no longer in history")?;
     let direct_delivery = if message
         .delivery_route
         .is_some_and(DeliveryRoute::has_peer_receipt)
@@ -726,6 +735,15 @@ async fn send_saved_text(
         message,
         direct_delivery: Some(direct_delivery),
     })
+}
+
+fn is_pending_version(latest: &LocalMsg, original: &LocalMsg) -> bool {
+    latest.direct_pending
+        && latest.direction == "out"
+        && latest.kind == "text"
+        && latest.ts == original.ts
+        && latest.edit_ts == original.edit_ts
+        && latest.payload == original.payload
 }
 
 async fn relay_saved_text(state: &AppState, peer: i64, message: &LocalMsg) -> Result<(), String> {
