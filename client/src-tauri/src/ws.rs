@@ -43,6 +43,16 @@ async fn finish_profile_lookup(state: &AppState, session_id: u64, name: &str, id
 async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64, login_id: u64) {
     match sm {
         ServerMsg::AuthOk { .. } => {}
+        ServerMsg::TurnCredentials { credentials } => {
+            let mut ws = state.ws.lock().await;
+            if let Some(turn) = ws
+                .as_mut()
+                .filter(|session| session.id == session_id)
+                .and_then(|session| session.turn.as_mut())
+            {
+                turn.renew(credentials);
+            }
+        }
         ServerMsg::P2pSignal {
             from,
             from_session,
@@ -59,8 +69,9 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64
             if route == DirectRoute::Turn
                 && !signal.turn_candidate.is_some_and(|address| {
                     session
-                        .turn_endpoint
-                        .is_some_and(|endpoint| endpoint.permits(address))
+                        .turn
+                        .as_ref()
+                        .is_some_and(|turn| turn.endpoint.permits(address))
                 })
             {
                 return;

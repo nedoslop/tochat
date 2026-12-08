@@ -11,8 +11,8 @@ use tokio::task::JoinHandle;
 use crate::audio::AudioManager;
 use crate::crypto::{build_cipher, Cipher, EncryptionConfig, EncryptionMethod};
 use crate::db::Database;
-use crate::p2p::{DirectRoute, DirectSessions, LanProbe, PeerSignal, TurnCredentials};
-use crate::protocol::{ClientMsg, TurnEndpoint, UserStatus};
+use crate::p2p::{DirectRoute, DirectSessions, LanProbe, PeerSignal, TurnAccess, TurnCredentials};
+use crate::protocol::{ClientMsg, UserStatus};
 
 /// Per-peer encryption: config + cached cipher.
 ///
@@ -75,7 +75,7 @@ pub struct WsSession {
     pub p2p_ready: bool,
     pub local_ipv4: Option<Ipv4Addr>,
     pub stun_server: Option<SocketAddrV4>,
-    pub turn_endpoint: Option<TurnEndpoint>,
+    pub turn: Option<TurnAccess>,
     pub p2p_probes: HashMap<DirectRoute, LanProbe>,
     pub profile_lookups: LookupWaiters,
     pub pending_requested: bool,
@@ -135,7 +135,7 @@ pub struct AppState {
     pub ws: Mutex<Option<WsSession>>,
     pub lan_discovery: Mutex<LanDiscovery>,
     pub direct_sessions: DirectSessions,
-    pub turn_credentials: Option<TurnCredentials>,
+    pub turn_credentials: Option<Arc<TurnCredentials>>,
     /// Per-peer encryption state (in memory; persisted in the local DB).
     pub encryption: RwLock<EncryptionMap>,
     pub my_status: RwLock<UserStatus>,
@@ -159,7 +159,7 @@ impl AppState {
             me: RwLock::new(None),
             ws: Mutex::new(None),
             lan_discovery: Mutex::default(),
-            turn_credentials: TurnCredentials::from_environment(),
+            turn_credentials: TurnCredentials::from_environment().map(Arc::new),
             direct_sessions: DirectSessions::new(move || {
                 let _ = direct_app.emit("direct-peers-changed", ());
             }),

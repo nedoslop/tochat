@@ -6,6 +6,7 @@ pub const P2P_VERSION_HEADER: &str = "x-tochat-p2p-version";
 pub const P2P_VERSION: u16 = 1;
 
 pub const TURN_CAPABILITY_HEADER: &str = "x-tochat-turn";
+pub const TURN_CREDENTIALS_HEADER: &str = "x-tochat-turn-credentials";
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 pub struct TurnEndpoint {
@@ -19,6 +20,22 @@ impl TurnEndpoint {
         candidate.ip() == self.server.ip()
             && candidate.port() != 0
             && (self.relay_min..=self.relay_max).contains(&candidate.port())
+    }
+}
+
+#[derive(Clone, Deserialize)]
+pub struct TurnGrant {
+    pub username: String,
+    pub password: String,
+    pub valid_for_secs: u64,
+}
+
+impl std::fmt::Debug for TurnGrant {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TurnGrant")
+            .field("valid_for_secs", &self.valid_for_secs)
+            .finish_non_exhaustive()
     }
 }
 
@@ -195,6 +212,10 @@ pub enum ServerMsg {
         stun_server: Option<SocketAddrV4>,
         #[serde(skip_serializing_if = "Option::is_none")]
         turn_endpoint: Option<TurnEndpoint>,
+        turn_credentials: Option<TurnGrant>,
+    },
+    TurnCredentials {
+        credentials: TurnGrant,
     },
     P2pSignal {
         from: i64,

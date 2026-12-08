@@ -19,6 +19,7 @@ pub struct AppState {
     pub db: Database,
     pub stun_server: Option<SocketAddrV4>,
     pub turn_endpoint: Option<TurnEndpoint>,
+    pub turn_issuer: Option<Arc<crate::turn::TurnIssuer>>,
     /// Per-user list of active sessions (multi-device).
     pub online: Arc<DashMap<i64, Vec<OnlineSession>>>,
     /// Last known status per user; survives reconnects, cleared on restart.

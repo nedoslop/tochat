@@ -14,6 +14,7 @@ mod turn;
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rand::TryRng;
@@ -27,7 +28,7 @@ pub use direct::{DirectRoute, DirectSender, DirectSessions, DirectTransport};
 pub use secure::SecureLanProbe;
 use secure::SECURE_PACKET_SIZE;
 pub use text::{DirectMessage, TextFrame};
-pub use turn::TurnCredentials;
+pub use turn::{TurnAccess, TurnCredentials};
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
@@ -47,7 +48,7 @@ pub struct LanProbe {
     pub signals: mpsc::Sender<PeerSignal>,
 }
 
-pub enum ProbeNetwork<'a> {
+pub enum ProbeNetwork {
     Lan(Ipv4Addr),
     Internet {
         local_ip: Ipv4Addr,
@@ -55,7 +56,7 @@ pub enum ProbeNetwork<'a> {
     },
     Turn {
         endpoint: TurnEndpoint,
-        credentials: &'a TurnCredentials,
+        credentials: Arc<TurnCredentials>,
     },
 }
 
@@ -109,7 +110,7 @@ impl ProbeDiagnostics {
 }
 
 pub async fn check_connection(
-    network: ProbeNetwork<'_>,
+    network: ProbeNetwork,
     peer: i64,
     protection: Option<SecureLanProbe>,
     ws: mpsc::UnboundedSender<ClientMsg>,
@@ -153,7 +154,7 @@ pub async fn check_connection(
             if endpoint.server != credentials.server {
                 return Err("TURN credentials are configured for a different listener".into());
             }
-            let relay = turn::TurnSocket::allocate(credentials)
+            let relay = turn::TurnSocket::allocate(&credentials)
                 .await
                 .map_err(|_| "Could not allocate a TURN relay")?;
             let SocketAddr::V4(address) = relay.address() else {

@@ -403,6 +403,48 @@ The client validates the certificate and hostname, and uses `wss://` for
 WebSocket. Enter the final URL because registration does not follow redirects.
 HTTP can still be used with test accounts on a local server.
 
+### Automatic TURN credentials
+
+Use a same-host TLS reverse proxy and bind ToChat to a literal loopback
+address, such as `127.0.0.1`. Set `--turn-secret-file` to a protected file
+containing the same single-line secret as coturn's `static-auth-secret`.
+For systemd, copy the secret with `LoadCredential=turn-secret:/path/to/secret`
+and pass `--turn-secret-file %d/turn-secret` to ToChat. Generate one secret
+for the pair of services and keep it out of source control and logs.
+
+```sh
+cargo run --locked --manifest-path server/Cargo.toml -- \
+  --host 127.0.0.1 --port 8080 --db /path/to/chat.db \
+  --stun-server 203.0.113.10:3478 --turn-server 203.0.113.10:3479 \
+  --turn-secret-file /path/to/turn-secret
+```
+
+In the Nginx TLS virtual host, proxy registration and WebSocket upgrades.
+Overwrite `X-Forwarded-Proto` with the scheme Nginx negotiated. Treat programs
+that can connect directly to the loopback listener as trusted. Keep the
+backend off the public interface.
+
+```nginx
+location = /register {
+    proxy_pass http://127.0.0.1:8080;
+}
+location = /login {
+    proxy_pass http://127.0.0.1:8080;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+Use a trusted HTTPS Server URL on both updated clients. The server issues
+one-hour TURN credentials after successful WSS authentication, then sends
+an update every 45 minutes on that WebSocket. The client keeps the credentials
+in memory for new allocations. Existing TURN routes continue using their
+current allocations. The three-line credential file still works for separate
+manual tests and clients using the previous negotiation. Apply coturn allocation
+quotas and restrict relay peers to the addresses used by your TURN deployment.
+
 ## Release preparation
 
 Remove the temporary P2P logs before packaging the release, including the

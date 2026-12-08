@@ -7,6 +7,7 @@ pub const P2P_VERSION_HEADER: &str = "x-tochat-p2p-version";
 pub const P2P_VERSION: u16 = 1;
 
 pub const TURN_CAPABILITY_HEADER: &str = "x-tochat-turn";
+pub const TURN_CREDENTIALS_HEADER: &str = "x-tochat-turn-credentials";
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 pub struct TurnEndpoint {
@@ -263,6 +264,11 @@ pub enum ServerMsg {
         stun_server: Option<SocketAddrV4>,
         #[serde(skip_serializing_if = "Option::is_none")]
         turn_endpoint: Option<TurnEndpoint>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_credentials: Option<crate::turn::TurnGrant>,
+    },
+    TurnCredentials {
+        credentials: crate::turn::TurnGrant,
     },
     P2pSignal {
         from: i64,

@@ -1,16 +1,19 @@
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::{net::UdpSocket, runtime::Handle, time};
 use turn::client::{Client, ClientConfig};
 use webrtc_util::Conn;
 
+use crate::protocol::{TurnEndpoint, TurnGrant};
+
 pub struct TurnCredentials {
-    pub server: std::net::SocketAddrV4,
+    pub server: SocketAddrV4,
     username: String,
     password: String,
+    expires: Option<Instant>,
 }
 
 impl TurnCredentials {
@@ -26,6 +29,7 @@ impl TurnCredentials {
                     server,
                     username: username.into(),
                     password: password.into(),
+                    expires: None,
                 })
             }
             _ => Err(io::Error::new(
@@ -42,6 +46,53 @@ impl TurnCredentials {
             Err(_) => {
                 eprintln!("Could not load the TURN credentials file");
                 None
+            }
+        }
+    }
+
+    fn from_grant(server: SocketAddrV4, grant: TurnGrant) -> Option<Self> {
+        if grant.valid_for_secs == 0 || grant.username.is_empty() || grant.password.is_empty() {
+            return None;
+        }
+        let expires = Instant::now().checked_add(Duration::from_secs(grant.valid_for_secs))?;
+        Some(Self {
+            server,
+            username: grant.username,
+            password: grant.password,
+            expires: Some(expires),
+        })
+    }
+}
+
+pub struct TurnAccess {
+    pub endpoint: TurnEndpoint,
+    pub credentials: Arc<TurnCredentials>,
+}
+
+impl TurnAccess {
+    pub fn new(
+        endpoint: TurnEndpoint,
+        grant: Option<TurnGrant>,
+        manual: Option<&Arc<TurnCredentials>>,
+    ) -> Option<Self> {
+        let credentials = grant
+            .and_then(|grant| TurnCredentials::from_grant(endpoint.server, grant))
+            .map(Arc::new)
+            .or_else(|| {
+                manual
+                    .filter(|credentials| credentials.server == endpoint.server)
+                    .cloned()
+            })?;
+        Some(Self {
+            endpoint,
+            credentials,
+        })
+    }
+
+    pub fn renew(&mut self, grant: TurnGrant) {
+        if self.credentials.expires.is_some() {
+            if let Some(credentials) = TurnCredentials::from_grant(self.endpoint.server, grant) {
+                self.credentials = Arc::new(credentials);
             }
         }
     }
@@ -125,6 +176,15 @@ pub(super) struct TurnSocket {
 
 impl TurnSocket {
     pub(super) async fn allocate(credentials: &TurnCredentials) -> io::Result<Self> {
+        if credentials
+            .expires
+            .is_some_and(|expires| Instant::now() >= expires)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "TURN credentials expired",
+            ));
+        }
         let server = SocketAddr::V4(credentials.server);
         let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
         socket.connect(server).await?;
@@ -207,6 +267,39 @@ mod tests {
     };
     use std::collections::HashSet;
     use tokio::sync::mpsc;
+
+    #[test]
+    fn renews_only_issued_credentials_and_keeps_allocations_independent() {
+        let endpoint = TurnEndpoint {
+            server: "192.0.2.1:3479".parse().unwrap(),
+            relay_min: 49300,
+            relay_max: 49331,
+        };
+        let manual = Arc::new(TurnCredentials {
+            server: endpoint.server,
+            username: "manual".into(),
+            password: "test".into(),
+            expires: None,
+        });
+        let grant = |name, valid_for_secs| TurnGrant {
+            username: String::from(name),
+            password: "test".into(),
+            valid_for_secs,
+        };
+        let mut legacy = TurnAccess::new(endpoint, None, Some(&manual)).unwrap();
+        legacy.renew(grant("not-requested", 30));
+        assert!(Arc::ptr_eq(&legacy.credentials, &manual));
+        assert!(TurnAccess::new(endpoint, Some(grant("expired", 0)), None).is_none());
+        let mut issued =
+            TurnAccess::new(endpoint, Some(grant("first", 30)), Some(&manual)).unwrap();
+        let old = Arc::clone(&issued.credentials);
+        issued.renew(grant("expired", 0));
+        assert!(Arc::ptr_eq(&old, &issued.credentials));
+        issued.renew(grant("refreshed", 60));
+        assert_eq!(issued.credentials.username, "refreshed");
+        assert_eq!(old.username, "first");
+        assert!(issued.credentials.expires > old.expires);
+    }
 
     #[tokio::test]
     #[ignore = "requires an authenticated coturn test listener"]

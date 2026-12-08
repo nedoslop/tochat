@@ -16,9 +16,10 @@ use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
 use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 
 use crate::db::Database;
+use crate::p2p::TurnAccess;
 use crate::protocol::{
-    ClientMsg, ServerMsg, TurnEndpoint, UserStatus, P2P_VERSION, P2P_VERSION_HEADER,
-    TURN_CAPABILITY_HEADER,
+    ClientMsg, ServerMsg, TurnEndpoint, TurnGrant, UserStatus, P2P_VERSION, P2P_VERSION_HEADER,
+    TURN_CAPABILITY_HEADER, TURN_CREDENTIALS_HEADER,
 };
 use crate::state::{user_db_path, AppState, Me, WsSession};
 
@@ -102,6 +103,7 @@ struct Authenticated {
     p2p_version: Option<u16>,
     stun_server: Option<SocketAddrV4>,
     turn_endpoint: Option<TurnEndpoint>,
+    turn_grant: Option<TurnGrant>,
 }
 
 enum ConnectError {
@@ -233,6 +235,11 @@ async fn authenticate(credentials: &Credentials) -> Result<Authenticated, Connec
                 .headers_mut()
                 .insert(TURN_CAPABILITY_HEADER, HeaderValue::from_static("1"));
         }
+        if request.uri().scheme_str() == Some("wss") {
+            request
+                .headers_mut()
+                .insert(TURN_CREDENTIALS_HEADER, HeaderValue::from_static("1"));
+        }
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_WS_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_WS_MESSAGE_BYTES));
@@ -265,12 +272,15 @@ async fn authenticate(credentials: &Credentials) -> Result<Authenticated, Connec
                         p2p_version,
                         stun_server,
                         turn_endpoint,
+                        turn_credentials,
                     }) = serde_json::from_str(&payload)
                     else {
                         return Err(ConnectError::Unavailable(
                             "Expected server authentication reply".into(),
                         ));
                     };
+                    let turn_grant = turn_credentials
+                        .filter(|_| matches!(socket.get_ref(), MaybeTlsStream::Rustls(_)));
                     return Ok(Authenticated {
                         socket,
                         user_id,
@@ -279,6 +289,7 @@ async fn authenticate(credentials: &Credentials) -> Result<Authenticated, Connec
                         p2p_version,
                         stun_server,
                         turn_endpoint,
+                        turn_grant,
                     });
                 }
                 Message::Ping(data) => {
@@ -310,13 +321,14 @@ fn install_socket(
         .p2p_version
         .filter(|&version| version == P2P_VERSION);
     let stun_server = p2p_version.and(connection.stun_server);
-    let turn_endpoint = p2p_version
+    let turn = p2p_version
         .and(connection.turn_endpoint)
-        .filter(|endpoint| {
-            state
-                .turn_credentials
-                .as_ref()
-                .is_some_and(|credentials| credentials.server == endpoint.server)
+        .and_then(|endpoint| {
+            TurnAccess::new(
+                endpoint,
+                connection.turn_grant,
+                state.turn_credentials.as_ref(),
+            )
         });
     let tcp = connection.socket.get_ref().get_ref();
     let local_ipv4 = tcp
@@ -461,7 +473,7 @@ fn install_socket(
         p2p_ready: p2p_version.is_some(),
         local_ipv4,
         stun_server,
-        turn_endpoint,
+        turn,
         p2p_probes: Default::default(),
         profile_lookups: Default::default(),
         pending_requested: true,
@@ -591,6 +603,8 @@ mod tests {
                         assert_eq!(request.uri().path(), "/login");
                         assert_eq!(request.headers()["authorization"], "test:test");
                         assert_eq!(request.headers()[P2P_VERSION_HEADER], "1");
+                        assert_eq!(request.headers()[TURN_CREDENTIALS_HEADER], "1");
+                        assert!(!request.headers().contains_key(TURN_CAPABILITY_HEADER));
                         Ok(response)
                     })
                     .await
@@ -602,6 +616,8 @@ mod tests {
                     "last_seen": 0,
                     "p2p_version": 1,
                     "stun_server": "192.0.2.1:3478",
+                    "turn_endpoint": {"server": "192.0.2.1:3479", "relay_min": 49300, "relay_max": 49331},
+                    "turn_credentials": {"username": "issued-test", "password": "test-token", "valid_for_secs": 3600},
                 });
                 socket
                     .send(Message::Text(auth.to_string().into()))
@@ -662,6 +678,12 @@ mod tests {
         assert_eq!(reconnected.user_id, first.user_id);
         assert_eq!(reconnected.p2p_version, Some(P2P_VERSION));
         assert_eq!(reconnected.stun_server, first.stun_server);
+        let turn = TurnAccess::new(
+            reconnected.turn_endpoint.unwrap(),
+            reconnected.turn_grant,
+            None,
+        );
+        assert!(turn.is_some());
         server.await.unwrap();
     }
 
@@ -682,11 +704,18 @@ mod tests {
             time::sleep(FIRST_RETRY + Duration::from_millis(100)).await;
             let listener = TcpListener::bind(address).await.unwrap();
             let (tcp, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let mut socket =
+                tokio_tungstenite::accept_hdr_async(tcp, |request: &Request, response| {
+                    assert!(!request.headers().contains_key(TURN_CREDENTIALS_HEADER));
+                    Ok(response)
+                })
+                .await
+                .unwrap();
             socket
                 .send(Message::Text(
                     json!({
                         "type": "auth_ok", "user_id": 42, "username": "test", "last_seen": 0,
+                        "turn_credentials": {"username": "issued-test", "password": "test-token", "valid_for_secs": 3600},
                     })
                     .to_string()
                     .into(),
@@ -706,6 +735,7 @@ mod tests {
         let connection = result.unwrap().map_err(ConnectError::message).unwrap();
         assert_eq!(connection.user_id, 42);
         assert_eq!(connection.p2p_version, None);
+        assert!(connection.turn_grant.is_none());
     }
 
     #[tokio::test]

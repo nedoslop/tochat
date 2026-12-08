@@ -3,6 +3,7 @@ use crate::protocol::{
     P2P_VERSION_HEADER, TURN_CAPABILITY_HEADER,
 };
 use crate::state::{AppState, OnlineSession};
+use crate::turn::{self, TurnIssuer};
 use crate::util::{hash_password, now_ms};
 use axum::{
     extract::{
@@ -17,7 +18,9 @@ use futures_util::{sink::SinkExt, stream::StreamExt};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc;
+use tokio::time::{self, Instant};
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -38,6 +41,11 @@ const MAX_P2P_SIGNAL_BYTES: usize = 1024;
 struct TypePeek {
     #[serde(rename = "type")]
     kind: String,
+}
+
+struct TurnNegotiation {
+    ready: bool,
+    issuer: Option<Arc<TurnIssuer>>,
 }
 
 pub async fn ws_handler(
@@ -63,11 +71,20 @@ pub async fn ws_handler(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u16>().ok())
         .filter(|&version| version == P2P_VERSION);
-    let turn_ready = p2p_version.is_some()
-        && state.turn_endpoint.is_some()
-        && headers
-            .get(TURN_CAPABILITY_HEADER)
-            .is_some_and(|value| value == "1");
+    let turn_available = p2p_version.is_some() && state.turn_endpoint.is_some();
+    let issuer = state
+        .turn_issuer
+        .as_ref()
+        .filter(|_| turn_available && turn::wants_grant(&headers))
+        .cloned();
+    let turn = TurnNegotiation {
+        ready: turn_available
+            && (issuer.is_some()
+                || headers
+                    .get(TURN_CAPABILITY_HEADER)
+                    .is_some_and(|value| value == "1")),
+        issuer,
+    };
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| {
@@ -78,7 +95,7 @@ pub async fn ws_handler(
                 username,
                 last_seen,
                 p2p_version,
-                turn_ready,
+                turn,
             )
         })
 }
@@ -108,7 +125,7 @@ async fn handle_socket(
     username: String,
     last_seen: i64,
     p2p_version: Option<u16>,
-    turn_ready: bool,
+    turn: TurnNegotiation,
 ) {
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
@@ -126,7 +143,8 @@ async fn handle_socket(
         last_seen,
         p2p_version,
         stun_server: p2p_version.and(state.stun_server),
-        turn_endpoint: state.turn_endpoint.filter(|_| turn_ready),
+        turn_endpoint: state.turn_endpoint.filter(|_| turn.ready),
+        turn_credentials: turn.issuer.as_ref().map(|issuer| issuer.issue(user_id)),
     });
     let _was_empty = state.add_session(
         user_id,
@@ -135,7 +153,7 @@ async fn handle_socket(
             session_id,
             status: initial_status,
             p2p_version,
-            turn_ready,
+            turn_ready: turn.ready,
         },
     );
 
@@ -206,34 +224,41 @@ async fn handle_socket(
     }
 
     // --- Outbound pump -----------------------------------------------------
+    let turn_ready = turn.ready;
+    let refresh_db = state.db.clone();
     let mut send_task = tokio::spawn(async move {
+        let mut refresh =
+            time::interval_at(Instant::now() + turn::REFRESH_PERIOD, turn::REFRESH_PERIOD);
+        refresh.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
+            let msg = tokio::select! {
                 Some(payload) = pong_rx.recv() => {
                     if sender.send(Message::Pong(payload)).await.is_err() {
                         break;
                     }
+                    continue;
                 }
-                msg = rx.recv() => {
-                    match msg {
-                        Some(m) => {
-                            let is_close = matches!(m, ServerMsg::Close { .. });
-                            let s = match serde_json::to_string(&m) {
-                                Ok(s) => s,
-                                Err(_) => continue,
-                            };
-                            if sender.send(Message::Text(s.into())).await.is_err() {
-                                break;
-                            }
-                            if is_close {
-                                let _ = sender.send(Message::Close(None)).await;
-                                break;
-                            }
-                        }
-                        None => break,
+                msg = rx.recv() => msg,
+                _ = refresh.tick(), if turn.issuer.is_some() => {
+                    if refresh_db.get_user_by_id(user_id).await.is_none() {
+                        break;
                     }
+                    turn.issuer.as_ref().map(|issuer|
+                        ServerMsg::TurnCredentials { credentials: issuer.issue(user_id) }
+                    )
                 }
-                else => break,
+            };
+            let Some(msg) = msg else { break };
+            let is_close = matches!(msg, ServerMsg::Close { .. });
+            let Ok(body) = serde_json::to_string(&msg) else {
+                continue;
+            };
+            if sender.send(Message::Text(body.into())).await.is_err() {
+                break;
+            }
+            if is_close {
+                let _ = sender.send(Message::Close(None)).await;
+                break;
             }
         }
     });

@@ -263,15 +263,16 @@ async fn run_transport_probe(
                     .stun_server
                     .ok_or("The server has not configured STUN")?,
             },
-            DirectRoute::Turn => ProbeNetwork::Turn {
-                endpoint: session
-                    .turn_endpoint
-                    .ok_or("TURN is unavailable for this connection")?,
-                credentials: state
-                    .turn_credentials
+            DirectRoute::Turn => {
+                let turn = session
+                    .turn
                     .as_ref()
-                    .ok_or("Configure TURN credentials")?,
-            },
+                    .ok_or("TURN is unavailable for this connection")?;
+                ProbeNetwork::Turn {
+                    endpoint: turn.endpoint,
+                    credentials: Arc::clone(&turn.credentials),
+                }
+            }
         };
         if session
             .p2p_probes
@@ -467,10 +468,7 @@ async fn run_wan_discovery(
     let first_wait = if route == DirectRoute::Turn {
         let Some(state) = weak.upgrade() else { return };
         let ws = state.ws.lock().await;
-        let Some(session) = ws
-            .as_ref()
-            .filter(|session| session.turn_endpoint.is_some())
-        else {
+        let Some(session) = ws.as_ref().filter(|session| session.turn.is_some()) else {
             return;
         };
         Duration::from_secs(if session.stun_server.is_some() { 24 } else { 3 })

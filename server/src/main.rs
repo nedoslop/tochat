@@ -2,6 +2,7 @@ mod auth;
 mod db;
 mod protocol;
 mod state;
+mod turn;
 mod util;
 mod ws;
 
@@ -54,6 +55,10 @@ struct Args {
 
     #[arg(long, env = "CHAT_TURN_RELAY_MAX", default_value_t = 49331)]
     turn_relay_max: u16,
+
+    /// Path to the coturn shared secret. Requires a loopback listener behind a TLS proxy.
+    #[arg(long, env = "CHAT_TURN_SECRET_FILE", requires = "turn_server")]
+    turn_secret_file: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
@@ -79,6 +84,15 @@ async fn main() {
             relay_max: args.turn_relay_max,
         }
     });
+    let turn_issuer = args.turn_secret_file.map(|path| {
+        assert!(
+            args.host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()),
+            "TURN credential issuance requires a loopback bind address behind a TLS proxy",
+        );
+        Arc::new(turn::TurnIssuer::from_file(&path).expect("failed to read the TURN shared secret"))
+    });
     let db = Database::open(&args.db).expect("failed to open database");
     let state = AppState {
         db,
@@ -87,6 +101,7 @@ async fn main() {
         pulls: Arc::new(DashMap::new()),
         stun_server: args.stun_server,
         turn_endpoint,
+        turn_issuer,
     };
 
     let app = Router::new()
