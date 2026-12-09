@@ -4,10 +4,12 @@ mod audio;
 mod commands;
 mod crypto;
 mod db;
+mod file_transfer;
 mod p2p;
 mod protocol;
 mod sound;
 mod state;
+mod stream_file;
 mod tls;
 mod util;
 mod ws;
@@ -32,7 +34,16 @@ pub fn run() {
             let theme = read_theme(&dir);
             commands::apply_window_theme(app.handle(), &theme);
             let state = AppState::new(app.handle().clone(), dir);
-            app.manage(Arc::new(state));
+            let state = Arc::new(state);
+            let weak = Arc::downgrade(&state);
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    let Some(state) = weak.upgrade() else { return };
+                    state.files.expire().await;
+                }
+            });
+            app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -79,6 +90,11 @@ pub fn run() {
             commands::get_peer,
             commands::list_local_peers,
             commands::save_data_url,
+            file_transfer::begin_file_upload,
+            file_transfer::append_file_upload,
+            file_transfer::discard_file_upload,
+            file_transfer::finish_file_upload,
+            file_transfer::save_streamed_file,
             commands::audio_play,
             commands::audio_probe,
             commands::audio_pause,

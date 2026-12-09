@@ -6,6 +6,7 @@ const DELIVERY_ROUTE_LABELS = {
   internet: "Direct Internet",
   turn: "TURN relay",
   server: "Server",
+  server_stream: "Server",
 };
 
 export function deliveryRouteLabel(route) {
@@ -15,7 +16,7 @@ export function deliveryRouteLabel(route) {
 export function preserveDeliveryRoute(current, incoming) {
   const route = current?.delivery_route;
   if (!route) return incoming;
-  const peerConfirmed = route === "lan" || route === "internet" || route === "turn";
+  const peerConfirmed = route === "lan" || route === "internet" || route === "turn" || route === "server_stream";
   // A receipt can update the cache while an older send or history snapshot is in flight.
   if (!incoming.delivery_route || (peerConfirmed && incoming.delivery_route === "server")) {
     return {

@@ -121,7 +121,13 @@ export async function setupEvents() {
   });
   await listen("file-transfer-progress", ({ payload }) => {
     if (state.sessionId !== payload.session_id) return;
-    const route = { lan: "LAN", internet: "Internet P2P", turn: "TURN" }[payload.route]
+    const route = {
+      lan: "LAN",
+      internet: "Internet P2P",
+      turn: "TURN",
+      server_stream: "Server relay",
+      preparing: "Preparing file",
+    }[payload.route]
       || payload.route;
     const attempt = String(payload.attempt);
     if (transfer.dataset.id !== payload.id ||
@@ -132,7 +138,7 @@ export async function setupEvents() {
       transfer.dataset.route = route || "";
       cancelTransfer.disabled = false;
     }
-    const awaitingReceipt = route && payload.sent === payload.total;
+    const awaitingReceipt = route && payload.route !== "preparing" && payload.sent === payload.total;
     if (awaitingReceipt) cancelTransfer.disabled = true;
     let status = route || "Waiting for a connection";
     if (awaitingReceipt) status += " · Waiting for delivery confirmation";

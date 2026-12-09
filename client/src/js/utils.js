@@ -61,7 +61,7 @@ export function formatDate(ts) {
 /** Human-readable byte size. */
 export function formatBytes(n) {
   if (!n || n < 0) return "";
-  const units = ["B", "KB", "MB", "GB"];
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
   let i = 0;
   while (n >= 1024 && i < units.length - 1) {
     n /= 1024;
@@ -96,11 +96,12 @@ export function cssEscape(s) {
 export function parseFilePayload(payload) {
   try {
     const v = JSON.parse(payload);
-    if (v && typeof v === "object" && typeof v.data === "string") {
+    if (v && typeof v === "object" && (typeof v.data === "string" || v.streamed === true)) {
       return {
         name: typeof v.name === "string" && v.name ? v.name : null,
         size: typeof v.size === "number" ? v.size : null,
-        data: v.data,
+        data: typeof v.data === "string" ? v.data : "",
+        streamed: v.streamed === true,
       };
     }
   } catch (_) {}

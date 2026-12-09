@@ -12,3 +12,6 @@ mod p2p;
 mod protocol;
 #[path = "../../src-tauri/src/util.rs"]
 mod util;
+
+#[path = "../../src-tauri/src/stream_file.rs"]
+mod stream_file;

@@ -1,9 +1,11 @@
 use std::io::{self, Write};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 
-use base64::{engine::general_purpose::STANDARD, Engine};
 use kcp::Kcp;
 use serde::{Deserialize, Serialize};
+
+use crate::stream_file::{StreamFrame, StreamPacket, DIRECT_BLOCK};
+use crate::util::valid_id;
 
 use super::attachment::{DirectAttachment, FileChunk, FileOffer};
 use super::{random_nonce, secure::PacketCipher, Nonce};
@@ -45,10 +47,6 @@ impl DirectMessage {
     }
 }
 
-pub(super) fn valid_id(id: &str) -> bool {
-    id.len() == 24 && STANDARD.decode(id).is_ok_and(|bytes| bytes.len() == 16)
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum TextFrame {
@@ -60,6 +58,8 @@ pub enum TextFrame {
         id: String,
     },
     FileSupport,
+    StreamSupport,
+    Stream(StreamPacket),
     FileStart(FileOffer),
     FileData(FileChunk),
     FileAbort {
@@ -80,7 +80,8 @@ impl TextFrame {
             Self::Receipt { id } | Self::FileAbort { id } | Self::FileRejected { id } => {
                 valid_id(id)
             }
-            Self::FileSupport => true,
+            Self::FileSupport | Self::StreamSupport => true,
+            Self::Stream(packet) => packet.valid(DIRECT_BLOCK),
             Self::FileStart(offer) => offer.is_valid(),
             Self::FileData(chunk) => chunk.is_valid(),
             Self::FileReceived(_) => false,
@@ -148,7 +149,11 @@ impl TextChannel {
         let payload = serde_json::to_vec(frame).map_err(|_| "Could not encode direct text")?;
         // Bulk data must leave space for chat messages and control frames.
         let limit = match frame {
-            TextFrame::FileData(_) => MAX_FILE_SEGMENTS,
+            TextFrame::FileData(_)
+            | TextFrame::Stream(StreamPacket {
+                frame: StreamFrame::Data { .. },
+                ..
+            }) => MAX_FILE_SEGMENTS,
             TextFrame::Message(_) | TextFrame::Test { .. } => MAX_DATA_SEGMENTS,
             _ => MAX_TOTAL_SEGMENTS,
         };

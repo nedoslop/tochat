@@ -22,6 +22,8 @@ Tests cover:
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import inspect
 import json
 import os
@@ -58,8 +60,11 @@ def register(username: str, password: str = "password123") -> requests.Response:
     )
 
 
-def open_ws(username: str, password: str = "password123", *, p2p_version: str | None = None):
+def open_ws(username: str, password: str = "password123", *, p2p_version: str | None = None,
+            file_stream: bool = False):
     headers = {"Authorization": f"{username}:{password}"}
+    if file_stream:
+        headers["X-Tochat-File-Stream"] = "1"
     if p2p_version is not None:
         headers["X-Tochat-P2P-Version"] = p2p_version
     # Support both websockets 13.x (extra_headers) and 14+ (additional_headers)
@@ -643,6 +648,59 @@ async def establish(w1, w2, id1, id2):
     await w1.send(json.dumps({"type": "history_response", "to": id2, "messages": [
         {"id": "e0", "from": id1, "to": id2, "ts": 1, "edit_ts": 1, "kind": "text", "payload": "hi"}]}))
     await recv_type(w2, "history_response")
+
+
+@pytest.mark.asyncio
+async def test_stream_relay_delivers_over_sixteen_mib_in_bounded_blocks():
+    alice, bob = unique_user(), unique_user()
+    assert register(alice).status_code == 200
+    assert register(bob).status_code == 200
+    async with (
+        open_ws(alice, file_stream=True) as a,
+        open_ws(bob) as legacy,
+        open_ws(bob, file_stream=True) as b,
+    ):
+        alice_auth = await drain_handshake(a)
+        bob_auth = await drain_handshake(b)
+        legacy_auth = await drain_handshake(legacy)
+        assert alice_auth["file_stream"] is True
+        assert bob_auth["file_stream"] is True
+        assert legacy_auth["file_stream"] is False
+        alice_id, bob_id = alice_auth["user_id"], bob_auth["user_id"]
+
+        async def send(ws, to, packet, session=None):
+            await ws.send(json.dumps(dict(type="file_stream", to=to, reply_to=session, packet=packet)))
+
+        await send(a, bob_id, "before establishment")
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(b, "file_stream", timeout=0.25)
+
+        await establish(a, b, alice_id, bob_id)
+        await send(a, bob_id, "start")
+        offer = await recv_type(b, "file_stream")
+        assert offer["from"] == alice_id and offer["packet"] == "start"
+        await send(b, alice_id, "ready", offer["from_session"])
+        response = await recv_type(a, "file_stream")
+        assert response["from"] == bob_id and response["packet"] == "ready"
+
+        block = bytes(range(256)) * 256
+        sent = hashlib.sha256()
+        received = hashlib.sha256()
+        total = 16 * 1024 * 1024 + 29
+        count = 0
+        for offset in range(0, total, len(block)):
+            data = block[:min(len(block), total - offset)]
+            await send(a, bob_id, base64.b64encode(data).decode(), response["from_session"])
+            wire = await recv_type(b, "file_stream")
+            assert wire["from_session"] == offer["from_session"]
+            decoded = base64.b64decode(wire["packet"], validate=True)
+            sent.update(data)
+            received.update(decoded)
+            count += len(decoded)
+        assert count == total and sent.hexdigest() == received.hexdigest()
+
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(legacy, "file_stream", timeout=0.25)
 
 
 @pytest.mark.asyncio

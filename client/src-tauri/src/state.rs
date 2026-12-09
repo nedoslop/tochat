@@ -73,6 +73,7 @@ pub struct WsSession {
     pub id: u64,
     pub tx: mpsc::UnboundedSender<ClientMsg>,
     pub p2p_ready: bool,
+    pub file_stream: bool,
     pub local_ipv4: Option<Ipv4Addr>,
     pub stun_server: Option<SocketAddrV4>,
     pub turn: Option<TurnAccess>,
@@ -142,6 +143,7 @@ pub struct AppState {
     pub lan_discovery: Mutex<LanDiscovery>,
     pub direct_sessions: DirectSessions,
     pub outgoing_file: Mutex<Option<ActiveFileSend>>,
+    pub files: crate::file_transfer::Transfers,
     pub turn_credentials: Option<Arc<TurnCredentials>>,
     /// Per-peer encryption state (in memory; persisted in the local DB).
     pub encryption: RwLock<EncryptionMap>,
@@ -168,6 +170,7 @@ impl AppState {
             lan_discovery: Mutex::default(),
             turn_credentials: TurnCredentials::from_environment().map(Arc::new),
             outgoing_file: Mutex::new(None),
+            files: Default::default(),
             direct_sessions: DirectSessions::new(move || {
                 let _ = direct_app.emit("direct-peers-changed", ());
             }),
@@ -191,6 +194,7 @@ impl AppState {
 
     pub async fn close_direct_sessions(&self, matches: impl Fn(i64) -> bool) {
         self.cancel_outgoing_file(&matches).await;
+        self.files.close_peers(self, &matches).await;
         let mut discovery = self.lan_discovery.lock().await;
         discovery.cancel(&matches);
         self.direct_sessions.close_matching(matches).await;

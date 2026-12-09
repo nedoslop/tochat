@@ -10,7 +10,7 @@ import {
   deliveryRouteLabel,
   preserveDeliveryRoute,
 } from "./state.js";
-import { toast, dataUrlBytes, extFromDataUrl } from "./utils.js";
+import { toast, extFromDataUrl } from "./utils.js";
 import { showConfirm, showPrompt } from "./dialog.js";
 import {
   renderSidebar,
@@ -415,19 +415,48 @@ export async function sendAudio(dataUrl, originalName) {
   await sendMedia("audio", payload);
 }
 
+const UPLOAD_BLOCK = 256 * 1024;
+const LEGACY_NOTES_LIMIT = 16 * 1024 * 1024;
+
+function fileDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(reader.error || new Error("read error"));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export async function sendFile(file) {
-  const dataUrl = await new Promise((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => resolve(String(r.result || ""));
-    r.onerror = () => reject(r.error || new Error("read error"));
-    r.readAsDataURL(file);
+  const peer = state.currentPeer;
+  const sessionId = state.sessionId;
+  if (peer === null || sessionId === null || state.blocked.has(peer)) return;
+  if (peer === NOTES_PEER && file.size <= LEGACY_NOTES_LIMIT) {
+    const data = await fileDataUrl(file);
+    if (state.sessionId === sessionId && state.currentPeer === peer) {
+      await sendMedia("file", JSON.stringify({ name: file.name || "file", size: file.size, data }));
+    }
+    return;
+  }
+
+  const id = await invoke("begin_file_upload", {
+    peer, sessionId, name: file.name || "file", size: file.size,
   });
-  const payload = JSON.stringify({
-    name: file.name || "file",
-    size: file.size || dataUrlBytes(dataUrl),
-    data: dataUrl,
-  });
-  await sendMedia("file", payload);
+  try {
+    for (let offset = 0; offset < file.size; offset += UPLOAD_BLOCK) {
+      const url = await fileDataUrl(file.slice(offset, offset + UPLOAD_BLOCK));
+      await invoke("append_file_upload", { id, offset, data: url.slice(url.indexOf(",") + 1) });
+    }
+    const message = await invoke("finish_file_upload", { id });
+    if (state.sessionId !== sessionId) return;
+    if (peer > 0) state.peers.add(peer);
+    mergeSent(peer, message);
+    renderSidebar();
+    if (state.currentPeer === peer) renderMessages();
+    if (message.direct_pending) toast("File saved. Retry delivery when the other client is reachable.");
+  } finally {
+    await invoke("discard_file_upload", { id }).catch(() => {});
+  }
 }
 
 export async function editMessage(id) {

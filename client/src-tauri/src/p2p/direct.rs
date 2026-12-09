@@ -22,6 +22,8 @@ use super::text::{
 };
 use super::{p2p_debug, random_nonce, Nonce, SecureLanProbe, ACK, PROBE};
 
+use crate::stream_file::StreamPacket;
+
 const PING: u8 = 3;
 const PONG: u8 = 4;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
@@ -64,6 +66,7 @@ type AvailabilityChanged = dyn Fn() + Send + Sync;
 struct SessionReady {
     text: AtomicBool,
     files: AtomicBool,
+    streams: AtomicBool,
     file_routes_changed: watch::Sender<()>,
 }
 
@@ -292,6 +295,9 @@ impl DirectTransport {
                             if let Err(reason) = text.send(&TextFrame::FileSupport) {
                                 return reason;
                             }
+                            if let Err(reason) = text.send(&TextFrame::StreamSupport) {
+                                return reason;
+                            }
                             set_ready(&ready.text, true, availability_changed);
                             p2p_debug!("[p2p direct] peer={_peer} text=ready route={}", self.route.as_str());
                         }
@@ -319,6 +325,13 @@ impl DirectTransport {
                                 }
                                 TextFrame::Message(message) => Some(message.id.clone()),
                                 TextFrame::Test { .. } => None,
+                                TextFrame::StreamSupport => {
+                                    if !ready.streams.swap(true, Ordering::Relaxed) {
+                                        ready.file_routes_changed.send_replace(());
+                                    }
+                                    continue;
+                                }
+                                TextFrame::Stream(_) => None,
                                 TextFrame::FileSupport => {
                                     if !ready.files.swap(true, Ordering::Relaxed) {
                                         ready.file_routes_changed.send_replace(());
@@ -488,6 +501,23 @@ impl DirectSender {
         .map_err(|_| "File transfer stopped making progress")?
     }
 
+    pub fn same_session(&self, other: &Self) -> bool {
+        self.0.same_channel(&other.0)
+    }
+
+    pub fn queue_stream_reply(&self, packet: StreamPacket) {
+        let (result, _) = oneshot::channel();
+        let _ = self.0.try_send(SendText {
+            frame: TextFrame::Stream(packet),
+            receipt: None,
+            result,
+        });
+    }
+
+    pub async fn send_stream(&self, packet: StreamPacket) -> Result<(), &'static str> {
+        self.submit_file_frame(TextFrame::Stream(packet)).await
+    }
+
     pub async fn abort_file(&self, id: &str) {
         let _ = time::timeout(
             Duration::from_secs(1),
@@ -644,6 +674,7 @@ impl DirectSessions {
         let ready = Arc::new(SessionReady {
             text: AtomicBool::new(false),
             files: AtomicBool::new(false),
+            streams: AtomicBool::new(false),
             file_routes_changed: self.file_routes_changed.clone(),
         });
         let task_ready = ready.clone();
@@ -690,6 +721,25 @@ impl DirectSessions {
 
     pub async fn message_senders(&self, peer: i64) -> Vec<(DirectRoute, DirectSender)> {
         self.ready_senders(peer, false).await
+    }
+
+    pub fn watch_file_routes(&self) -> watch::Receiver<()> {
+        self.file_routes_changed.subscribe()
+    }
+
+    pub async fn stream_senders(&self, peer: i64) -> Vec<(DirectRoute, DirectSender)> {
+        let sessions = self.sessions.lock().await;
+        ROUTE_PREFERENCE
+            .iter()
+            .filter_map(|&route| {
+                let session = sessions.get(&(peer, route))?;
+                session
+                    .ready
+                    .streams
+                    .load(Ordering::Relaxed)
+                    .then(|| (route, session.outgoing.clone()))
+            })
+            .collect()
     }
 
     pub async fn file_senders(&self, peer: i64) -> Vec<(DirectRoute, DirectSender)> {
@@ -828,6 +878,145 @@ mod tests {
                 route,
             ),
         )
+    }
+
+    #[tokio::test]
+    #[ignore = "streams more than 16 MiB over the real UDP transport"]
+    async fn streamed_file_crosses_a_part_boundary_over_lan() {
+        use crate::stream_file::{
+            decode_block, FileInfo, FileSink, StreamFrame, DIRECT_BLOCK, PART_BYTES,
+        };
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        use sha2::{Digest, Sha256};
+
+        let alice = DirectSessions::default();
+        let bob = DirectSessions::default();
+        let (left, right) = transport_pair(DirectRoute::Lan).await;
+        let (alice_rx, mut acks) = mpsc::channel(8);
+        let (bob_rx, mut received) = mpsc::channel(8);
+        let (at_alice, at_bob) = (alice_rx.clone(), bob_rx.clone());
+        tokio::join!(
+            alice.start(20, left, move |frame| {
+                let queue = at_alice.clone();
+                async move {
+                    if let TextFrame::Stream(packet) = frame {
+                        return queue.send(packet.frame).await.is_ok();
+                    }
+                    false
+                }
+            }),
+            bob.start(10, right, move |frame| {
+                let queue = at_bob.clone();
+                async move {
+                    if let TextFrame::Stream(packet) = frame {
+                        return queue.send(packet).await.is_ok();
+                    }
+                    false
+                }
+            }),
+        );
+
+        async fn sender(sessions: &DirectSessions, peer: i64) -> DirectSender {
+            loop {
+                if let Some((_, sender)) = sessions.stream_senders(peer).await.into_iter().next() {
+                    return sender;
+                }
+                time::sleep(Duration::from_millis(25)).await;
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "tochat-large-lan-{}",
+            hex::encode(random_id().as_bytes())
+        ));
+        let length = PART_BYTES + 17;
+        let target = root.join("received.bin");
+        time::timeout(Duration::from_secs(180), async {
+            let (send, reply) = tokio::join!(sender(&alice, 20), sender(&bob, 10));
+            let (id, attempt) = (random_id(), random_id());
+            let frame = |frame| StreamPacket {
+                id: id.clone(),
+                attempt: attempt.clone(),
+                frame,
+            };
+            tokio::join!(
+                async {
+                    send.send_stream(frame(StreamFrame::Open {
+                        ts: 1,
+                        info: FileInfo::new("prepared.bin".into(), length).unwrap(),
+                    }))
+                    .await
+                    .unwrap();
+                    assert!(matches!(
+                        acks.recv().await,
+                        Some(StreamFrame::Ack { offset: 0 })
+                    ));
+                    let bytes = [13; DIRECT_BLOCK];
+                    let mut digest = Sha256::new();
+                    for offset in (0..length).step_by(DIRECT_BLOCK) {
+                        let data = &bytes[..(length - offset).min(DIRECT_BLOCK as u64) as usize];
+                        send.send_stream(frame(StreamFrame::Data {
+                            offset,
+                            data: STANDARD.encode(data),
+                        }))
+                        .await
+                        .unwrap();
+                        digest.update(data);
+                        let next = offset + data.len() as u64;
+                        if next % PART_BYTES == 0 || next == length {
+                            let ack = acks.recv().await;
+                            assert!(
+                                matches!(ack, Some(StreamFrame::Ack { offset }) if offset == next)
+                            );
+                        }
+                    }
+                    send.send_stream(frame(StreamFrame::End {
+                        digest: digest.finalize().into(),
+                    }))
+                    .await
+                    .unwrap();
+                    assert!(matches!(acks.recv().await, Some(StreamFrame::Complete)));
+                },
+                async {
+                    let opening = received.recv().await.unwrap();
+                    let StreamFrame::Open { info, .. } = opening.frame else {
+                        panic!("wrong opening frame")
+                    };
+                    let mut sink = FileSink::new(&root, info.size).await.unwrap();
+                    reply.queue_stream_reply(frame(StreamFrame::Ack { offset: 0 }));
+                    loop {
+                        let packet = received.recv().await.unwrap();
+                        assert_eq!(packet.id, id);
+                        assert_eq!(packet.attempt, attempt);
+                        match packet.frame {
+                            StreamFrame::Data { offset, data } => {
+                                let bytes = decode_block(&data, DIRECT_BLOCK).unwrap();
+                                sink.append(offset, &bytes).await.unwrap();
+                                let offset = sink.count();
+                                if offset % PART_BYTES == 0 || offset == info.size {
+                                    reply.queue_stream_reply(frame(StreamFrame::Ack { offset }));
+                                }
+                            }
+                            StreamFrame::End { digest } => {
+                                sink.finish(Some(digest))
+                                    .await
+                                    .unwrap()
+                                    .publish(&target)
+                                    .await
+                                    .unwrap();
+                                reply.queue_stream_reply(frame(StreamFrame::Complete));
+                                break;
+                            }
+                            other => panic!("unexpected stream frame: {other:?}"),
+                        }
+                    }
+                }
+            );
+        })
+        .await
+        .unwrap();
+        assert_eq!(tokio::fs::metadata(target).await.unwrap().len(), length);
+        tokio::fs::remove_dir_all(root).await.unwrap();
     }
 
     #[tokio::test]

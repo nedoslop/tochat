@@ -187,7 +187,6 @@ function closeAllMenus() {
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
-const MAX_FILE_BYTES = 16 * 1024 * 1024;
 
 function readAsDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -199,25 +198,18 @@ function readAsDataUrl(file) {
 }
 
 function kindForFile(file) {
-  if (file.type.startsWith("image/")) return "image";
-  if (file.type.startsWith("audio/")) return "audio";
+  if (file.type.startsWith("image/") && file.size <= MAX_IMAGE_BYTES) return "image";
+  if (file.type.startsWith("audio/") && file.size <= MAX_AUDIO_BYTES) return "audio";
   return "file";
 }
 
 function limitForKind(kind) {
-  if (kind === "image") return MAX_IMAGE_BYTES;
-  if (kind === "audio") return MAX_AUDIO_BYTES;
-  return MAX_FILE_BYTES;
+  return kind === "image" ? MAX_IMAGE_BYTES : MAX_AUDIO_BYTES;
 }
 
 async function dispatchFiles(files) {
   for (const file of files) {
     const kind = kindForFile(file);
-    const limit = limitForKind(kind);
-    if (file.size > limit) {
-      toast(`File too large (max ${Math.round(limit / (1024 * 1024))} MiB).`);
-      continue;
-    }
     try {
       if (kind === "image") {
         const dataUrl = await readAsDataUrl(file);
@@ -367,12 +359,6 @@ async function init() {
       const files = input.files;
       if (!files || files.length === 0) return;
       const file = files[0];
-      if (file.size > MAX_FILE_BYTES) {
-        toast(
-          `File too large (max ${Math.round(MAX_FILE_BYTES / (1024 * 1024))} MiB).`,
-        );
-        return;
-      }
       try {
         await sendFile(file);
       } catch (e) {

@@ -2,6 +2,9 @@ use std::net::{SocketAddr, SocketAddrV4};
 
 use serde::{Deserialize, Serialize};
 
+pub const FILE_STREAM_HEADER: &str = "x-tochat-file-stream";
+pub const MAX_STREAM_MESSAGE_BYTES: usize = 160 * 1024;
+
 pub const P2P_VERSION_HEADER: &str = "x-tochat-p2p-version";
 pub const P2P_VERSION: u16 = 1;
 
@@ -122,6 +125,11 @@ pub enum ClientMsg {
         to: i64,
         signal: P2pSignal,
     },
+    FileStream {
+        to: i64,
+        reply_to: Option<u64>,
+        packet: String,
+    },
     Send {
         to: i64,
         id: String,
@@ -209,6 +217,8 @@ pub enum ServerMsg {
         username: String,
         last_seen: i64,
         p2p_version: Option<u16>,
+        #[serde(default)]
+        file_stream: bool,
         stun_server: Option<SocketAddrV4>,
         #[serde(skip_serializing_if = "Option::is_none")]
         turn_endpoint: Option<TurnEndpoint>,
@@ -221,6 +231,11 @@ pub enum ServerMsg {
         from: i64,
         from_session: u64,
         signal: P2pSignal,
+    },
+    FileStream {
+        from: i64,
+        from_session: u64,
+        packet: String,
     },
     Peers {
         peers: Vec<PeerInfo>,

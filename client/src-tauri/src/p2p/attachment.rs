@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
-use super::text::valid_id;
+use crate::util::valid_id;
 
 pub(super) const CHUNK_BYTES: usize = 8 * 1024;
 const MAX_FILE_BYTES: usize = 16 * 1024 * 1024;

@@ -1,6 +1,6 @@
 use crate::protocol::{
-    ClientMsg, HistoryResponseMsg, MessageKind, P2pSignal, PeerInfo, ServerMsg, P2P_VERSION,
-    P2P_VERSION_HEADER, TURN_CAPABILITY_HEADER,
+    ClientMsg, HistoryResponseMsg, MessageKind, P2pSignal, PeerInfo, ServerMsg, FILE_STREAM_HEADER,
+    MAX_STREAM_MESSAGE_BYTES, P2P_VERSION, P2P_VERSION_HEADER, TURN_CAPABILITY_HEADER,
 };
 use crate::state::{AppState, OnlineSession};
 use crate::turn::{self, TurnIssuer};
@@ -85,6 +85,9 @@ pub async fn ws_handler(
                     .is_some_and(|value| value == "1")),
         issuer,
     };
+    let stream_ready = headers
+        .get(FILE_STREAM_HEADER)
+        .is_some_and(|value| value == "1");
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| {
@@ -96,6 +99,7 @@ pub async fn ws_handler(
                 last_seen,
                 p2p_version,
                 turn,
+                stream_ready,
             )
         })
 }
@@ -126,9 +130,11 @@ async fn handle_socket(
     last_seen: i64,
     p2p_version: Option<u16>,
     turn: TurnNegotiation,
+    stream_ready: bool,
 ) {
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
+    let (stream_tx, mut stream_rx) = mpsc::channel(8);
     // axum 0.8 wraps ping/pong payloads in `Bytes` (text in `Utf8Bytes`).
     // Carry `Bytes` end-to-end so pong replies need no copy.
     let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<axum::body::Bytes>();
@@ -142,6 +148,7 @@ async fn handle_socket(
         username: username.clone(),
         last_seen,
         p2p_version,
+        file_stream: stream_ready,
         stun_server: p2p_version.and(state.stun_server),
         turn_endpoint: state.turn_endpoint.filter(|_| turn.ready),
         turn_credentials: turn.issuer.as_ref().map(|issuer| issuer.issue(user_id)),
@@ -154,6 +161,7 @@ async fn handle_socket(
             status: initial_status,
             p2p_version,
             turn_ready: turn.ready,
+            stream_tx: stream_ready.then_some(stream_tx.clone()),
         },
     );
 
@@ -237,6 +245,7 @@ async fn handle_socket(
                     continue;
                 }
                 msg = rx.recv() => msg,
+                Some(msg) = stream_rx.recv() => Some(msg),
                 _ = refresh.tick(), if turn.issuer.is_some() => {
                     if outbound_db.get_user_by_id(user_id).await.is_none() {
                         break;
@@ -307,6 +316,11 @@ async fn handle_socket(
                     if kind == "p2p_signal" && t.len() > MAX_P2P_SIGNAL_BYTES {
                         continue;
                     }
+                    if kind == "file_stream"
+                        && (!stream_ready || t.len() > MAX_STREAM_MESSAGE_BYTES)
+                    {
+                        continue;
+                    }
                     let cm: ClientMsg = match serde_json::from_str(&t) {
                         Ok(c) => c,
                         Err(_) => continue,
@@ -371,6 +385,29 @@ async fn handle_client(
                 p2p_version.filter(|_| signal.turn_candidate.is_none() || turn_ready)
             {
                 handle_p2p_signal(me_id, session_id, to, version, signal, state).await;
+            }
+        }
+        ClientMsg::FileStream {
+            to,
+            reply_to,
+            packet,
+        } => {
+            if to != me_id && !packet.is_empty() {
+                let access = state.db.send_context(me_id, to).await;
+                if access.exists
+                    && !access.blocked
+                    && matches!(access.relationship, Some((_, true)))
+                {
+                    state.relay_file_block(
+                        to,
+                        reply_to,
+                        ServerMsg::FileStream {
+                            from: me_id,
+                            from_session: session_id,
+                            packet,
+                        },
+                    );
+                }
             }
         }
         ClientMsg::Send {

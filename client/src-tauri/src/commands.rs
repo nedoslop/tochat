@@ -541,6 +541,17 @@ fn direct_frame_handler(
                     local.kind = kind.into();
                     local
                 }
+                TextFrame::Stream(packet) => {
+                    crate::file_transfer::receive(
+                        &state,
+                        login_id,
+                        peer,
+                        crate::file_transfer::StreamRoute::Direct(route),
+                        packet,
+                    )
+                    .await;
+                    return true;
+                }
                 TextFrame::Receipt { id } => {
                     return match db.confirm_direct_delivery(peer, &id, delivery_route).await {
                         Ok(true) => {
@@ -655,6 +666,14 @@ pub async fn retry_text_message(
         })
         .ok_or("This message has no pending direct delivery")?;
     drop(lifecycle);
+    if let Some(info) = crate::file_transfer::stored_file(&message) {
+        let message =
+            crate::file_transfer::retry(&state, &db, login_id, peer, message, info).await?;
+        return Ok(TextSendResult {
+            message,
+            direct_delivery: None,
+        });
+    }
     if let Some(kind) = AttachmentKind::from_kind(&message.kind) {
         let file = DirectAttachment::from_payload(id, message.ts, kind, &message.payload)
             .ok_or("Unsupported attachment")?;
@@ -971,6 +990,7 @@ pub async fn cancel_file_transfer(
     id: String,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
+    crate::file_transfer::cancel_upload(&state, &id).await;
     if let Some(active) = state.outgoing_file.lock().await.as_ref() {
         if active.id == id {
             active.cancel.send_replace(true);
@@ -1142,9 +1162,12 @@ pub async fn delete_message(
     state: State<'_, Arc<AppState>>,
 ) -> Result<LocalMsg, String> {
     let db = state.active_db().await?;
-    let (ts, kind, read, delivery_route) = db
-        .get_message(peer, &id)
-        .await
+    let previous = db.get_message(peer, &id).await;
+    let streamed = previous
+        .as_ref()
+        .and_then(crate::file_transfer::stored_file)
+        .is_some();
+    let (ts, kind, read, delivery_route) = previous
         .map(|m| (m.ts, m.kind, m.read, m.delivery_route))
         .unwrap_or_else(|| (now_ms(), "text".into(), false, None));
     let k = kind_from_str(&kind);
@@ -1173,6 +1196,9 @@ pub async fn delete_message(
                 payload: wire,
             });
         }
+        if streamed {
+            crate::file_transfer::remove_local_file(&state, peer, &id, true).await;
+        }
         return Ok(LocalMsg {
             id,
             direction: "out".into(),
@@ -1187,6 +1213,9 @@ pub async fn delete_message(
         });
     }
     send_outgoing(&state, peer, &id, ts, edit_ts, k, "", true).await?;
+    if streamed {
+        crate::file_transfer::remove_local_file(&state, peer, &id, true).await;
+    }
     Ok(LocalMsg {
         id,
         direction: "out".into(),
@@ -1397,6 +1426,7 @@ pub async fn set_status(status: String, state: State<'_, Arc<AppState>>) -> Resu
 pub async fn clear_chat(peer: i64, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     let db = state.active_db().await?;
     db.clear_peer(peer).await;
+    crate::file_transfer::clear_peer_files(&state, peer).await;
     Ok(())
 }
 
@@ -1405,6 +1435,7 @@ pub async fn leave_chat(peer: i64, state: State<'_, Arc<AppState>>) -> Result<()
     let db = state.active_db().await?;
     state.close_peer_p2p(peer).await;
     db.delete_peer(peer).await;
+    crate::file_transfer::clear_peer_files(&state, peer).await;
     drop(db);
     let tx = { state.ws.lock().await.as_ref().map(|s| s.tx.clone()) };
     if let Some(tx) = tx {
@@ -1522,6 +1553,8 @@ pub async fn update_badge(count: i64, app: tauri::AppHandle) -> Result<(), Strin
 
 #[tauri::command]
 pub async fn wipe_local_data(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    state.cancel_outgoing_file(|_| true).await;
+    state.files.close_peers(&state, |_| true).await;
     let had_db = {
         let guard = state.db.read().await.clone();
         if let Some(db) = guard {
@@ -1540,6 +1573,7 @@ pub async fn wipe_local_data(state: State<'_, Arc<AppState>>) -> Result<(), Stri
     if let (Some(m), Some(url)) = (me, server_url) {
         let path = user_db_path(&state.data_dir, &m.username, &url);
         let _ = std::fs::remove_file(&path);
+        let _ = tokio::fs::remove_dir_all(path.with_extension("files")).await;
     }
     {
         let mut map = state.encryption.write().await;

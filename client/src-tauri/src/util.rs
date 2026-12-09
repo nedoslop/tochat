@@ -16,6 +16,10 @@ pub fn now_ms() -> i64 {
 }
 
 /// Random 16-byte id, base64-encoded.
+pub fn valid_id(id: &str) -> bool {
+    id.len() == 24 && STANDARD.decode(id).is_ok_and(|bytes| bytes.len() == 16)
+}
+
 pub fn random_id() -> String {
     let mut bytes = [0u8; 16];
     rand::rngs::SysRng

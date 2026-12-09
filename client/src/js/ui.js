@@ -1,3 +1,4 @@
+import { invoke } from "./api.js";
 import { state, NOTES_PEER, displayName, avatarFor, deliveryRouteLabel } from "./state.js";
 import {
   avatarColor,
@@ -8,6 +9,7 @@ import {
   parseFilePayload,
   extFromDataUrl,
   downloadDataUrl,
+  toast,
   cssEscape,
 } from "./utils.js";
 import { buildAudioPlayer } from "./audio.js";
@@ -501,7 +503,11 @@ function messageEl(m, peer, isFresh = false) {
     a.appendChild(dl);
     a.addEventListener("click", (ev) => {
       ev.preventDefault();
-      downloadDataUrl(info.data, name);
+      if (info.streamed) {
+        void invoke("save_streamed_file", { peer, id: m.id }).catch((error) => toast(String(error)));
+      } else {
+        void downloadDataUrl(info.data, name);
+      }
     });
     body.appendChild(a);
   } else {

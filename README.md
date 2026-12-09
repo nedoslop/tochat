@@ -188,29 +188,35 @@ Text above 8 KiB, edits, and deletions use WebSocket. If a
 message was queued on a direct route and none of the routes confirms
 delivery, it stays in local history for retry.
 
-## Send attachments over P2P
+## Send files and media
 
-Updated clients can send files and audio up to 16 MiB and images up to 8 MiB
-over the same encrypted session. Attach a file in the normal chat composer.
-The progress bar shows the route and how much has been queued. The recipient
-verifies the file against its SHA-256 digest and stores it in local history
-before sending the delivery receipt. The message then shows its delivery route.
+Use the file attachment button for files of any size that fit on the
+sender's and recipient's disks. The client reads and writes bounded blocks.
+On direct UDP and TURN, it groups these blocks into parts of up to 16 MiB.
+The WebSocket relay forwards blocks of up to 64 KiB and waits for the
+recipient's acknowledgments. It requires an updated server and two active,
+compatible clients in an accepted chat.
 
-With no ready route that supports attachments, the client uses WebSocket if
-connected. This also covers older clients. If an active transfer loses its
-route, the client tries another ready session. When both P2P and WebSocket
-are unavailable, it shows **Waiting for a connection** for up to 20 seconds.
-A new P2P session or a restored WebSocket can take over automatically.
-Each retry sends the file from the beginning with the same message ID. Use
-**Cancel** while waiting for a connection or queuing the file. If delivery
-remains unconfirmed, use **Retry delivery** in local history.
+The recipient checks the whole-file SHA-256 before adding the file to local
+history. **Direct LAN**, **Direct Internet**, **TURN relay**, or **Server**
+beside the message records the delivery route. The sender and recipient
+keep local copies. Devices that sync chat history get the metadata for these
+files and need their own local copy to download them.
 
-To test offline delivery, open the same keyed chat on both updated clients
-and wait for **Direct LAN**. Stop the separate test ToChat server, attach a
-file on each device, and download the received copies. Check the **Direct
-LAN** label, compare SHA-256 checksums, and verify one history entry per file.
-Repeat with **Direct Internet** and **TURN relay**, leaving coturn running
-during the TURN test.
+If the transfer loses its route, the client tries another ready route with
+the same message ID. It waits up to 20 seconds for a route while offline.
+A retry starts from the beginning. Use **Cancel** to interrupt preparation
+or transfer and **Retry delivery** to retry from local history.
+
+A small file up to 16 MiB can fall back to the original WebSocket format
+for older clients or servers. The dedicated image and audio buttons retain
+their limits of 8 MiB and 16 MiB respectively. Larger images and audio can
+be attached as files. Large attachments in Notes are stored on the current
+device.
+
+For a two-device test, send a file larger than 16 MiB. Compare SHA-256
+checksums after downloading it. Repeat over LAN, direct Internet, TURN,
+and WebSocket relay. Test cancellation and retry during a file transfer.
 
 ## Direct test text on LAN
 
@@ -250,11 +256,10 @@ session remains the preferred route for new text. Older clients and
 connections without a ready direct session use WebSocket for new messages.
 Confirmed direct messages remain in local history and are skipped for retry.
 
-After an unconfirmed direct attempt, ToChat checks the routes that are ready
-at that moment, including a route that appeared while it was waiting for a
-receipt. It tries each direct route once per send or retry, in priority order,
-then falls back to WebSocket if connected. Each attempt uses the same message
-ID and timestamp.
+After an unconfirmed text send, ToChat tries each remaining ready route in
+priority order, then uses WebSocket if connected. Attachments can retry on a
+replacement session, including another session of the same route. Each send
+keeps the original message ID and timestamp across attempts.
 
 Choose **Retry delivery** (↻) on an unconfirmed message to try again. A direct
 receipt confirms that the peer stored the message. A WebSocket queue entry

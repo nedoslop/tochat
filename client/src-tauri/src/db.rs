@@ -12,6 +12,7 @@ pub enum DeliveryRoute {
     Internet,
     Turn,
     Server,
+    ServerStream,
 }
 
 impl DeliveryRoute {
@@ -21,6 +22,7 @@ impl DeliveryRoute {
             Self::Internet => "internet",
             Self::Turn => "turn",
             Self::Server => "server",
+            Self::ServerStream => "server_stream",
         }
     }
 
@@ -30,6 +32,7 @@ impl DeliveryRoute {
             "internet" => Some(Self::Internet),
             "turn" => Some(Self::Turn),
             "server" => Some(Self::Server),
+            "server_stream" => Some(Self::ServerStream),
             _ => None,
         }
     }
@@ -328,7 +331,7 @@ impl Database {
             .execute(
                 "INSERT INTO messages
                  (peer_id, id, direction, ts, edit_ts, kind, payload, plaintext, read, direct_pending, delivery_route)
-                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, 1, 0, ?7, ?8)
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, 1, ?9, ?7, ?8)
                  ON CONFLICT(peer_id, id) DO NOTHING",
                 params![
                     peer,
@@ -339,6 +342,7 @@ impl Database {
                     message.payload,
                     message.direct_pending,
                     message.delivery_route.map(DeliveryRoute::as_str),
+                    message.read,
                 ],
             )
             .map_err(|error| error.to_string())?;

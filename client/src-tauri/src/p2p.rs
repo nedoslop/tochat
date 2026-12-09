@@ -35,7 +35,6 @@ use tokio::time::{self, Instant, MissedTickBehavior};
 use crate::protocol::{ClientMsg, P2pSignal, TurnEndpoint};
 pub use attachment::{AttachmentKind, DirectAttachment};
 use direct::DatagramSocket;
-#[cfg(test)]
 pub use direct::DirectSender;
 pub use direct::{send_direct_text, DirectRoute, DirectSessions, DirectTransport, FileAttempt};
 pub use secure::SecureLanProbe;

@@ -18,8 +18,8 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use crate::db::Database;
 use crate::p2p::TurnAccess;
 use crate::protocol::{
-    ClientMsg, ServerMsg, TurnEndpoint, TurnGrant, UserStatus, P2P_VERSION, P2P_VERSION_HEADER,
-    TURN_CAPABILITY_HEADER, TURN_CREDENTIALS_HEADER,
+    ClientMsg, ServerMsg, TurnEndpoint, TurnGrant, UserStatus, FILE_STREAM_HEADER, P2P_VERSION,
+    P2P_VERSION_HEADER, TURN_CAPABILITY_HEADER, TURN_CREDENTIALS_HEADER,
 };
 use crate::state::{user_db_path, AppState, Me, WsSession};
 
@@ -101,6 +101,7 @@ struct Authenticated {
     username: String,
     last_seen: i64,
     p2p_version: Option<u16>,
+    file_stream: bool,
     stun_server: Option<SocketAddrV4>,
     turn_endpoint: Option<TurnEndpoint>,
     turn_grant: Option<TurnGrant>,
@@ -230,6 +231,9 @@ async fn authenticate(credentials: &Credentials) -> Result<Authenticated, Connec
         request
             .headers_mut()
             .insert(P2P_VERSION_HEADER, HeaderValue::from(P2P_VERSION));
+        request
+            .headers_mut()
+            .insert(FILE_STREAM_HEADER, HeaderValue::from_static("1"));
         if credentials.turn_enabled {
             request
                 .headers_mut()
@@ -270,6 +274,7 @@ async fn authenticate(credentials: &Credentials) -> Result<Authenticated, Connec
                         username,
                         last_seen,
                         p2p_version,
+                        file_stream,
                         stun_server,
                         turn_endpoint,
                         turn_credentials,
@@ -287,6 +292,7 @@ async fn authenticate(credentials: &Credentials) -> Result<Authenticated, Connec
                         username,
                         last_seen,
                         p2p_version,
+                        file_stream,
                         stun_server,
                         turn_endpoint,
                         turn_grant,
@@ -452,6 +458,7 @@ fn install_socket(
             }
         };
         if let Some(lost) = lost {
+            reader_state.files.close_relay(id).await;
             lost.writer.abort();
             drop(lost);
             if !closed_by_server && *reader_state.login_id.borrow() == login.id {
@@ -471,6 +478,7 @@ fn install_socket(
         id,
         tx,
         p2p_ready: p2p_version.is_some(),
+        file_stream: connection.file_stream,
         local_ipv4,
         stun_server,
         turn,

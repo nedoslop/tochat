@@ -12,6 +12,7 @@ pub struct OnlineSession {
     pub status: UserStatus,
     pub p2p_version: Option<u16>,
     pub turn_ready: bool,
+    pub stream_tx: Option<mpsc::Sender<ServerMsg>>,
 }
 
 #[derive(Clone)]
@@ -68,6 +69,23 @@ impl AppState {
                 && target_session.is_none_or(|id| id == session.session_id)
         }) {
             let _ = session.tx.send(msg.clone());
+        }
+    }
+
+    pub fn relay_file_block(&self, user: i64, target: Option<u64>, msg: ServerMsg) {
+        let Some(sessions) = self.online.get(&user) else {
+            return;
+        };
+        for session in sessions
+            .iter()
+            .filter(|s| target.is_none_or(|id| id == s.session_id))
+        {
+            if let Some(tx) = &session.stream_tx {
+                if !tx.is_closed() {
+                    let _ = tx.try_send(msg);
+                    return;
+                }
+            }
         }
     }
 

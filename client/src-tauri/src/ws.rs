@@ -43,6 +43,21 @@ async fn finish_profile_lookup(state: &AppState, session_id: u64, name: &str, id
 async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64, login_id: u64) {
     match sm {
         ServerMsg::AuthOk { .. } => {}
+        ServerMsg::FileStream {
+            from,
+            from_session,
+            packet,
+        } => {
+            crate::file_transfer::receive_relay(
+                state,
+                login_id,
+                session_id,
+                from,
+                from_session,
+                &packet,
+            )
+            .await;
+        }
         ServerMsg::TurnCredentials { credentials } => {
             let mut ws = state.ws.lock().await;
             if let Some(turn) = ws
@@ -215,6 +230,7 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64
             if let Ok(db) = state.active_db().await {
                 db.delete_peer(peer).await;
             }
+            crate::file_transfer::clear_peer_files(state, peer).await;
             let _ = state.app.emit("chat-left", json!({ "peer": peer }));
         }
         ServerMsg::Blocked { users } => {
@@ -231,6 +247,7 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64
             state.cancel_outgoing_file(blocked).await;
             drop(discovery);
             drop(ws);
+            state.files.close_peers(state, blocked).await;
             let _ = state.app.emit("blocked", json!(users));
         }
         ServerMsg::Profile {
@@ -346,6 +363,9 @@ async fn handle_incoming(
             Ok(None) => return,
             Err(_) => {}
         }
+    }
+    if message.kind == "file" && message.payload.is_empty() {
+        crate::file_transfer::remove_local_file(state, from, &message.id, false).await;
     }
     publish_incoming(state, from, &message).await;
 }
