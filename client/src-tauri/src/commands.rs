@@ -23,6 +23,8 @@ pub const NOTES_PEER: i64 = 0;
 /// Overlap subtracted from the incremental sync cursor. Absorbs small
 /// clock skew between the two machines; re-sent messages dedupe by id.
 const SYNC_OVERLAP_MS: i64 = 10_000;
+const FILE_ROUTE_WAIT: Duration = Duration::from_secs(20);
+const MAX_FILE_SESSIONS: usize = 4;
 
 // ---------- auth ----------
 
@@ -848,43 +850,63 @@ async fn send_saved_attachment(
     let mut attempted = false;
     let mut complete_queued = false;
     let mut tried = Vec::new();
-    while !*cancelled.borrow() {
-        let senders = {
+    let mut recovery_deadline = None;
+    let mut server_route = state.connection_id.subscribe();
+    let emit_progress = |route: Option<DirectRoute>, attempt, sent| {
+        let _ = state.app.emit(
+            "file-transfer-progress",
+            json!({
+                "session_id": login_id,
+                "id": message.id,
+                "name": file.offer.name,
+                "sent": sent,
+                "total": file.offer.size,
+                "route": route.map(DeliveryRoute::from),
+                "attempt": attempt,
+            }),
+        );
+    };
+    while !*cancelled.borrow() && tried.len() < MAX_FILE_SESSIONS {
+        let sender = {
             let _lifecycle = state.login_lifecycle.lock().await;
             if *state.login_id.borrow() != login_id
                 || state.lan_discovery.lock().await.blocked.contains(&peer)
-                || !db
+            {
+                break;
+            }
+            let sender = state.direct_sessions.next_file_sender(peer, &tried).await;
+            if sender.is_some()
+                && !db
                     .get_message(peer, &message.id)
                     .await
                     .is_some_and(|latest| is_pending_version(&latest, &message))
             {
                 break;
             }
-            state.direct_sessions.file_senders(peer).await
+            sender
         };
-        let Some((route, sender)) = senders
-            .into_iter()
-            .find(|(route, _)| !tried.contains(route))
-        else {
-            break;
+        let Some((route, sender)) = sender else {
+            if server_sender(state).await.is_ok() {
+                break;
+            }
+            let deadline = *recovery_deadline.get_or_insert_with(|| {
+                emit_progress(None, tried.len(), 0);
+                tokio::time::Instant::now() + FILE_ROUTE_WAIT
+            });
+            tokio::select! {
+                biased;
+                _ = cancelled.changed() => break,
+                _ = tokio::time::sleep_until(deadline) => break,
+                _ = state.direct_sessions.wait_for_file_sender(peer, &tried) => {}
+                _ = server_route.changed() => {}
+            }
+            continue;
         };
-        tried.push(route);
+        recovery_deadline = None;
+        tried.push(sender.clone());
         // An empty attachment can be committed as soon as the offer arrives.
         complete_queued |= file.offer.size == 0;
-        let emit_progress = |sent| {
-            let _ = state.app.emit(
-                "file-transfer-progress",
-                json!({
-                    "session_id": login_id,
-                    "id": message.id,
-                    "name": file.offer.name,
-                    "sent": sent,
-                    "total": file.offer.size,
-                    "route": DeliveryRoute::from(route),
-                }),
-            );
-        };
-        emit_progress(0);
+        emit_progress(Some(route), tried.len(), 0);
         let mut percent = 0;
         let result = tokio::select! {
             biased;
@@ -897,7 +919,7 @@ async fn send_saved_attachment(
                 let progress = 100 * sent / file.offer.size.max(1);
                 if progress > percent {
                     percent = progress;
-                    emit_progress(sent);
+                    emit_progress(Some(route), tried.len(), sent);
                 }
             }) => result,
         };

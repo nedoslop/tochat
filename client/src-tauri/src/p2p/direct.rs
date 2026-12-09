@@ -10,7 +10,7 @@ use serde::Serialize;
 #[cfg(debug_assertions)]
 use sha2::{Digest, Sha256};
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, oneshot, Mutex, Semaphore};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Semaphore};
 use tokio::task::{self, JoinHandle};
 use tokio::time::{self, Instant, MissedTickBehavior};
 
@@ -61,10 +61,10 @@ fn log_message(stage: &str, from: SocketAddr, to: SocketAddr, hash: [u8; 32]) {
 
 type AvailabilityChanged = dyn Fn() + Send + Sync;
 
-#[derive(Default)]
 struct SessionReady {
     text: AtomicBool,
     files: AtomicBool,
+    file_routes_changed: watch::Sender<()>,
 }
 
 fn set_ready(ready: &AtomicBool, value: bool, notify: &AvailabilityChanged) {
@@ -320,7 +320,9 @@ impl DirectTransport {
                                 TextFrame::Message(message) => Some(message.id.clone()),
                                 TextFrame::Test { .. } => None,
                                 TextFrame::FileSupport => {
-                                    ready.files.store(true, Ordering::Relaxed);
+                                    if !ready.files.swap(true, Ordering::Relaxed) {
+                                        ready.file_routes_changed.send_replace(());
+                                    }
                                     continue;
                                 }
                                 TextFrame::FileRejected { id } => {
@@ -412,6 +414,7 @@ pub struct DirectSessions {
     sessions: Arc<Mutex<HashMap<(i64, DirectRoute), Session>>>,
     availability_changed: Arc<AvailabilityChanged>,
     incoming_files: Arc<Semaphore>,
+    file_routes_changed: watch::Sender<()>,
 }
 
 #[cfg(test)]
@@ -569,6 +572,7 @@ impl DirectSessions {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             availability_changed: Arc::new(availability_changed),
             incoming_files: Arc::new(Semaphore::new(2)),
+            file_routes_changed: watch::channel(()).0,
         }
     }
 
@@ -637,7 +641,11 @@ impl DirectSessions {
         }
         let registry = Arc::downgrade(&self.sessions);
         let (outgoing, receiver) = mpsc::channel(4);
-        let ready = Arc::new(SessionReady::default());
+        let ready = Arc::new(SessionReady {
+            text: AtomicBool::new(false),
+            files: AtomicBool::new(false),
+            file_routes_changed: self.file_routes_changed.clone(),
+        });
         let task_ready = ready.clone();
         let availability_changed = self.availability_changed.clone();
         let incoming_files = self.incoming_files.clone();
@@ -686,6 +694,29 @@ impl DirectSessions {
 
     pub async fn file_senders(&self, peer: i64) -> Vec<(DirectRoute, DirectSender)> {
         self.ready_senders(peer, true).await
+    }
+
+    pub async fn next_file_sender(
+        &self,
+        peer: i64,
+        tried: &[DirectSender],
+    ) -> Option<(DirectRoute, DirectSender)> {
+        self.file_senders(peer)
+            .await
+            .into_iter()
+            .find(|(_, sender)| !tried.iter().any(|old| sender.0.same_channel(&old.0)))
+    }
+
+    pub async fn wait_for_file_sender(&self, peer: i64, tried: &[DirectSender]) {
+        let mut routes = self.file_routes_changed.subscribe();
+        loop {
+            if self.next_file_sender(peer, tried).await.is_some() {
+                return;
+            }
+            if routes.changed().await.is_err() {
+                return;
+            }
+        }
     }
 
     async fn ready_senders(&self, peer: i64, file: bool) -> Vec<(DirectRoute, DirectSender)> {
@@ -915,6 +946,89 @@ mod tests {
         })
         .await
         .expect("encrypted attachments and delivery receipts without a server");
+    }
+
+    #[tokio::test]
+    async fn attachment_waits_for_a_replacement_session_and_keeps_its_id() {
+        let alice = DirectSessions::default();
+        let bob = DirectSessions::default();
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        let receiver = |confirm: bool| {
+            let db = db.clone();
+            move |frame| {
+                let db = db.clone();
+                async move {
+                    if let TextFrame::FileReceived(file) = frame {
+                        let mut row = LocalMsg::new_text(
+                            file.offer.id.clone(),
+                            file.offer.ts,
+                            "in",
+                            file.payload(),
+                        );
+                        row.kind = "file".into();
+                        assert_eq!(db.store_direct_message(10, &row).await.unwrap(), !confirm);
+                        return confirm;
+                    }
+                    false
+                }
+            }
+        };
+        let id = random_id();
+        let payload =
+            r#"{"name":"attachment.bin","data":"data:application/octet-stream;base64,Y2hhdA=="}"#;
+        let file =
+            DirectAttachment::from_payload(id.clone(), 42, AttachmentKind::File, payload).unwrap();
+
+        time::timeout(Duration::from_secs(18), async {
+            let (left, right) = transport_pair(DirectRoute::Lan).await;
+            tokio::join!(
+                alice.start(20, left, |_| future::ready(true)),
+                bob.start(10, right, receiver(false)),
+            );
+            alice.wait_for_file_sender(20, &[]).await;
+            let (_, sender) = alice.next_file_sender(20, &[]).await.unwrap();
+            assert_eq!(
+                sender.send_attachment(&file, |_| {}).await,
+                FileAttempt::Interrupted
+            );
+            let tried = [sender];
+            assert!(time::timeout(
+                Duration::from_millis(100),
+                alice.wait_for_file_sender(20, &tried)
+            )
+            .await
+            .is_err());
+
+            tokio::join!(
+                alice.close_matching(|peer| peer == 20),
+                bob.close_matching(|peer| peer == 10),
+            );
+            tokio::join!(alice.wait_for_file_sender(20, &tried), async {
+                time::sleep(Duration::from_millis(100)).await;
+                let (left, right) = transport_pair(DirectRoute::Lan).await;
+                tokio::join!(
+                    alice.start(20, left, |_| future::ready(true)),
+                    bob.start(10, right, receiver(true)),
+                );
+            });
+            let (route, sender) = alice.next_file_sender(20, &tried).await.unwrap();
+            assert_eq!(route, DirectRoute::Lan);
+            assert_eq!(
+                sender.send_attachment(&file, |_| {}).await,
+                FileAttempt::Confirmed
+            );
+        })
+        .await
+        .unwrap();
+
+        let saved = db.get_messages(10, None, None).await;
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].id, id);
+        assert_eq!(saved[0].ts, 42);
+        assert_eq!(
+            crate::util::decode_payload_bytes(&saved[0].payload).unwrap(),
+            b"chat"
+        );
     }
 
     #[tokio::test]

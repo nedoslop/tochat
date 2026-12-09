@@ -197,11 +197,13 @@ verifies the file against its SHA-256 digest and stores it in local history
 before sending the delivery receipt. The message then shows its delivery route.
 
 With no ready route that supports attachments, the client uses WebSocket if
-connected. This also covers older clients. If an active transfer fails, the
-client can retry on another ready route with the same message ID. A retry sends
-the file from the beginning. When delivery cannot be confirmed, use **Retry
-delivery** on the message in local history. Use **Cancel** while the file is
-still being queued.
+connected. This also covers older clients. If an active transfer loses its
+route, the client tries another ready session. When both P2P and WebSocket
+are unavailable, it shows **Waiting for a connection** for up to 20 seconds.
+A new P2P session or a restored WebSocket can take over automatically.
+Each retry sends the file from the beginning with the same message ID. Use
+**Cancel** while waiting for a connection or queuing the file. If delivery
+remains unconfirmed, use **Retry delivery** in local history.
 
 To test offline delivery, open the same keyed chat on both updated clients
 and wait for **Direct LAN**. Stop the separate test ToChat server, attach a

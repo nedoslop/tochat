@@ -121,20 +121,28 @@ export async function setupEvents() {
   });
   await listen("file-transfer-progress", ({ payload }) => {
     if (state.sessionId !== payload.session_id) return;
-    if (transfer.dataset.id !== payload.id || transfer.dataset.route !== payload.route) {
-      transfer.dataset.id = payload.id;
-      transfer.dataset.route = payload.route;
-      cancelTransfer.disabled = false;
-    }
     const route = { lan: "LAN", internet: "Internet P2P", turn: "TURN" }[payload.route]
       || payload.route;
-    const waiting = payload.sent === payload.total;
-    if (waiting) cancelTransfer.disabled = true;
-    transferLabel.textContent = waiting
-      ? `${payload.name} · ${route} · Waiting for delivery confirmation`
-      : `${payload.name} · ${route}`;
+    const attempt = String(payload.attempt);
+    if (transfer.dataset.id !== payload.id ||
+        transfer.dataset.attempt !== attempt ||
+        transfer.dataset.route !== (route || "")) {
+      transfer.dataset.id = payload.id;
+      transfer.dataset.attempt = attempt;
+      transfer.dataset.route = route || "";
+      cancelTransfer.disabled = false;
+    }
+    const awaitingReceipt = route && payload.sent === payload.total;
+    if (awaitingReceipt) cancelTransfer.disabled = true;
+    let status = route || "Waiting for a connection";
+    if (awaitingReceipt) status += " · Waiting for delivery confirmation";
+    transferLabel.textContent = `${payload.name} · ${status}`;
     transferProgress.max = Math.max(1, payload.total);
-    transferProgress.value = waiting ? transferProgress.max : payload.sent;
+    if (route) {
+      transferProgress.value = awaitingReceipt ? transferProgress.max : payload.sent;
+    } else {
+      transferProgress.removeAttribute("value");
+    }
     transfer.hidden = false;
   });
   await listen("file-transfer-ended", ({ payload }) => {
