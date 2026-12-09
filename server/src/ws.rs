@@ -176,9 +176,7 @@ async fn handle_socket(
     let _ = tx.send(ServerMsg::Peers {
         peers: resolve_peers(&state, &peers).await,
     });
-    let _ = tx.send(ServerMsg::PendingChats {
-        users: resolve_peers(&state, &pending).await,
-    });
+    let _ = tx.send(ServerMsg::RefreshPendingChats);
     let _ = tx.send(ServerMsg::Blocked {
         users: resolve_peers(&state, &blocked).await,
     });
@@ -186,9 +184,9 @@ async fn handle_socket(
     // Ship each known peer's profile (ONE batched DB pass, not N queries).
     let mut profile_ids: Vec<i64> = peers
         .iter()
-        .chain(pending.iter())
-        .chain(blocked.iter())
         .copied()
+        .chain(pending.iter().map(|(id, _)| *id))
+        .chain(blocked.iter().copied())
         .collect();
     profile_ids.sort_unstable();
     profile_ids.dedup();
@@ -225,7 +223,7 @@ async fn handle_socket(
 
     // --- Outbound pump -----------------------------------------------------
     let turn_ready = turn.ready;
-    let refresh_db = state.db.clone();
+    let outbound_db = state.db.clone();
     let mut send_task = tokio::spawn(async move {
         let mut refresh =
             time::interval_at(Instant::now() + turn::REFRESH_PERIOD, turn::REFRESH_PERIOD);
@@ -240,7 +238,7 @@ async fn handle_socket(
                 }
                 msg = rx.recv() => msg,
                 _ = refresh.tick(), if turn.issuer.is_some() => {
-                    if refresh_db.get_user_by_id(user_id).await.is_none() {
+                    if outbound_db.get_user_by_id(user_id).await.is_none() {
                         break;
                     }
                     turn.issuer.as_ref().map(|issuer|
@@ -248,7 +246,18 @@ async fn handle_socket(
                     )
                 }
             };
-            let Some(msg) = msg else { break };
+            let msg = match msg {
+                Some(ServerMsg::RefreshPendingChats) => ServerMsg::PendingChats {
+                    users: outbound_db
+                        .list_pending_chats(user_id)
+                        .await
+                        .into_iter()
+                        .map(|(id, username)| PeerInfo { id, username })
+                        .collect(),
+                },
+                Some(msg) => msg,
+                None => break,
+            };
             let is_close = matches!(msg, ServerMsg::Close { .. });
             let Ok(body) = serde_json::to_string(&msg) else {
                 continue;
@@ -405,10 +414,7 @@ async fn handle_client(
             before,
         } => handle_pull_history(me_id, from, since, limit, before, state, tx).await,
         ClientMsg::ListPending => {
-            let ids = state.db.list_pending_chats(me_id).await;
-            let _ = tx.send(ServerMsg::PendingChats {
-                users: resolve_peers(state, &ids).await,
-            });
+            let _ = tx.send(ServerMsg::RefreshPendingChats);
         }
         ClientMsg::DeleteAccount { password } => {
             handle_delete_account(me_id, &password, state, tx).await
@@ -640,7 +646,9 @@ async fn handle_send(
     }
     let deliverable = match ctx.relationship {
         None => {
-            state.db.ensure_relationship_initiated(me_id, to_id).await;
+            if state.db.ensure_relationship_initiated(me_id, to_id).await {
+                state.send_to_user(to_id, ServerMsg::RefreshPendingChats);
+            }
             false
         }
         Some((initiator_id, established)) => {
@@ -648,6 +656,7 @@ async fn handle_send(
             if implicit_accept {
                 state.db.establish_relationship(me_id, to_id).await;
                 notify_peer_pair(state, me_id, to_id).await;
+                state.send_to_user(me_id, ServerMsg::RefreshPendingChats);
             }
             established || implicit_accept
         }
@@ -808,6 +817,7 @@ async fn handle_history_response(
     if !established {
         state.db.establish_relationship(me_id, to_id).await;
         notify_peer_pair(state, me_id, to_id).await;
+        state.send_to_user(to_id, ServerMsg::RefreshPendingChats);
     }
     state.send_to_user(
         to_id,

@@ -224,14 +224,15 @@ impl Database {
 
     // ---- relationships ----
 
-    pub async fn ensure_relationship_initiated(&self, initiator: i64, other: i64) {
+    pub async fn ensure_relationship_initiated(&self, initiator: i64, other: i64) -> bool {
         let (a, b) = order(initiator, other);
         let conn = self.conn.lock().await;
-        let _ = conn.execute(
+        conn.execute(
             "INSERT OR IGNORE INTO relationships (user_a, user_b, initiator, established) \
              VALUES (?1, ?2, ?3, 0)",
             params![a, b, initiator],
-        );
+        )
+        .is_ok_and(|inserted| inserted > 0)
     }
 
     pub async fn get_relationship(&self, u1: i64, u2: i64) -> Option<(i64, bool)> {
@@ -297,17 +298,18 @@ impl Database {
         }
     }
 
-    pub async fn list_pending_chats(&self, user_id: i64) -> Vec<i64> {
+    pub async fn list_pending_chats(&self, user_id: i64) -> Vec<(i64, String)> {
         let conn = self.conn.lock().await;
         let mut stmt = match conn.prepare_cached(
-            "SELECT initiator FROM relationships \
-             WHERE established = 0 AND initiator != ?1 \
-             AND (user_a = ?1 OR user_b = ?1)",
+            "SELECT r.initiator, u.username FROM relationships r \
+             JOIN users u ON u.id = r.initiator \
+             WHERE r.established = 0 AND r.initiator != ?1 \
+             AND (r.user_a = ?1 OR r.user_b = ?1)",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let rows = stmt.query_map([user_id], |r| r.get::<_, i64>(0));
+        let rows = stmt.query_map([user_id], |r| Ok((r.get(0)?, r.get(1)?)));
         match rows {
             Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
             Err(_) => Vec::new(),

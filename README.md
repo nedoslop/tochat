@@ -268,10 +268,12 @@ and WebSocket heartbeat to detect a stale connection. It should show
 the network switch and verify it resolves after the new connection opens.
 The settings menu also has a **Reconnect** action for the current account.
 
-While connected, the client checks for pending chats every 15 seconds and
-coalesces requests until the snapshot arrives. Leave
-the recipient in an open chat and send a first message from a new contact.
-Check that the **Pending** count updates without opening the list.
+The server sends the pending chat list to every connected device when a
+request is created or accepted. Signing in again fetches the current list.
+Clients also check every 15 seconds for compatibility with older servers.
+To test the live update, leave the recipient in another chat and send a first
+message from a new contact. Check that the **Pending** count updates without
+opening the list, then accept the request on either device and check both.
 To check blocking, block the peer while connected to the server. The local
 direct session closes and WebSocket traffic is subject to the server's block
 rules. Unblocking allows a fresh direct connection check.

@@ -281,6 +281,9 @@ pub enum ServerMsg {
     PendingChats {
         users: Vec<PeerInfo>,
     },
+    /// Ask the outbound task to fetch the current list in WebSocket order.
+    #[serde(skip)]
+    RefreshPendingChats,
     PeerOnline {
         user_id: i64,
         status: UserStatus,

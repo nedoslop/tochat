@@ -5,7 +5,7 @@ Tests cover:
 1. HTTP registration and input validation.
 2. WebSocket authentication (handshake, invalid credentials, missing headers).
 3. Initial presence and profile synchronization.
-4. First message initiation (pending chat, manual pull, no unprompted notifications).
+4. First message initiation (live pending list updates and manual history pull).
 5. The CRITICAL EDGE CASE:
    - User 1 messages User 2 (offline)
    - User 1 goes offline
@@ -35,9 +35,7 @@ import requests
 import websockets
 import websockets.exceptions
 
-PORT = 18080
-BASE = f"http://127.0.0.1:{PORT}"
-WS_URL = f"ws://127.0.0.1:{PORT}/login"
+from conftest import BASE, WS_URL
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SERVER_DIR = PROJECT_ROOT / "server"
@@ -266,27 +264,37 @@ async def test_first_message_is_pending_until_manually_pulled():
         auth1 = await drain_handshake(w1)
         id1 = auth1["user_id"]
 
-        async with open_ws(u2, "pw") as w2:
+        async with open_ws(u2, "pw") as w2, open_ws(u2, "pw") as w2_second:
             auth2 = await drain_handshake(w2)
             id2 = auth2["user_id"]
+            await drain_handshake(w2_second)
 
-            # User 1 sends first message to User 2
-            await w1.send(json.dumps({
+            first = {
                 "type": "send",
                 "to": id2,
                 "id": "msg_001",
                 "ts": 1000,
                 "kind": "text",
                 "payload": "Hello from u1"
-            }))
+            }
+            await w1.send(json.dumps(first))
 
-            # User 2 must NOT receive the message directly!
-            await expect_silence(w2, timeout=0.6)
+            # Both recipient devices are notified before either polls.
+            expected = [{"id": id1, "username": u1}]
+            assert (await recv_type(w2, "pending_chats"))["users"] == expected
+            assert (await recv_type(w2_second, "pending_chats"))["users"] == expected
 
-            # User 2 lists pending chats
+            # A repeat send neither delivers text nor creates another request.
+            await w1.send(json.dumps({**first, "id": "msg_still_pending"}))
+            with pytest.raises(asyncio.TimeoutError):
+                await recv_type(w2, "message", timeout=0.4)
+            with pytest.raises(asyncio.TimeoutError):
+                await recv_type(w2_second, "pending_chats", timeout=0.4)
+
+            # Explicit list requests still return the same snapshot.
             await w2.send(json.dumps({"type": "list_pending"}))
             pending = await recv_type(w2, "pending_chats")
-            assert any(p["id"] == id1 for p in pending["users"])
+            assert pending["users"] == expected
 
             # User 2 manually pulls history from User 1
             await w2.send(json.dumps({
@@ -321,6 +329,7 @@ async def test_first_message_is_pending_until_manually_pulled():
             assert resp["from"] == id1
             assert len(resp["messages"]) == 1
             assert resp["messages"][0]["payload"] == "Hello from u1"
+            assert (await recv_type(w2_second, "pending_chats"))["users"] == []
 
             # Direct connection is now established
             await w1.send(json.dumps({
@@ -657,7 +666,7 @@ async def test_unsolicited_history_response_is_dropped():
 
         # Pending chat: initiator answers without having been asked
         await w1.send(json.dumps({"type": "send", "to": id2, "id": "m", "ts": 1, "kind": "text", "payload": "hi"}))
-        await asyncio.sleep(0.05)
+        assert (await recv_type(w2, "pending_chats"))["users"] == [{"id": id1, "username": u1}]
         await w1.send(json.dumps({**spam, "to": id2}))
         await expect_silence(w2, timeout=0.5)
         # ...and it must not have established the chat: u2 still has it pending
@@ -723,6 +732,7 @@ async def test_leave_chat_notifies_both_sides_and_stops_delivery():
 
         # Chat is gone: a new message starts a fresh pending chat, no direct delivery
         await w1.send(json.dumps({"type": "send", "to": id2, "id": "after", "ts": 5, "kind": "text", "payload": "x"}))
+        assert (await recv_type(w2, "pending_chats"))["users"] == [{"id": id1, "username": u1}]
         await expect_silence(w2, timeout=0.5)
 
 
