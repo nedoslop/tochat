@@ -85,6 +85,7 @@ pub fn run() {
             commands::unblock_user,
             commands::list_blocked,
             commands::generate_psk,
+            commands::generate_psk_qr_svg,
             commands::set_profile,
             commands::resolve_user,
             commands::get_peer,

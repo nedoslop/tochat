@@ -975,6 +975,14 @@
     gap: 10px;
 }
 
+.enc-qr-tools { display: grid; gap: 7px; }
+.enc-qr-actions { display: flex; gap: 6px; }
+.enc-qr-actions select { min-width: 0; flex: 1; }
+.enc-qr-view { display: grid; justify-items: center; gap: 4px; }
+.enc-qr-view img { width: 176px; height: 176px; image-rendering: pixelated; background: white; }
+.enc-qr-scanner { display: grid; gap: 6px; }
+.enc-qr-scanner video { width: 100%; max-height: 200px; object-fit: cover; background: #111; border-radius: 6px; }
+
 .enc-title {
     font-weight: 600;
     font-size: 13px;

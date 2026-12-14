@@ -304,6 +304,27 @@
                                                 Generate
                                             </button>
                                         </div>
+                                        <div class="enc-qr-tools" id="enc-qr-tools" hidden>
+                                            <div class="enc-qr-actions">
+                                                <select id="enc-qr-lifetime" aria-label="QR code lifetime">
+                                                    <option value="60">1 min</option>
+                                                    <option value="300" selected>5 min</option>
+                                                    <option value="900">15 min</option>
+                                                </select>
+                                                <button type="button" id="enc-qr-show" class="btn btn-ghost btn-sm">Show QR</button>
+                                                <button type="button" id="enc-qr-scan" class="btn btn-ghost btn-sm">Scan</button>
+                                            </div>
+                                            <div id="enc-qr-view" class="enc-qr-view" hidden>
+                                                <img id="enc-qr-image" alt="Temporary chat key QR code" />
+                                                <span id="enc-qr-countdown" class="hint"></span>
+                                            </div>
+                                            <div id="enc-qr-scanner" class="enc-qr-scanner" hidden>
+                                                <video id="enc-qr-video" playsinline muted></video>
+                                                <input id="enc-qr-file" type="file" accept="image/*" hidden />
+                                                <button type="button" id="enc-qr-image-pick" class="btn btn-ghost btn-sm">Open QR image</button>
+                                            </div>
+                                            <div id="enc-qr-hint" class="hint" aria-live="polite"></div>
+                                        </div>
                                         <div class="hint" id="enc-secret-hint">
                                             Both sides must use the same secret.
                                         </div>

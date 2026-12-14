@@ -6,6 +6,28 @@
 
 import { refreshLanDiscovery } from "./lan.js";
 import { invoke } from "./api.js";
+
+let qrTimer;
+let cameraStream;
+let qrExpiresAt = 0;
+let qrGeneration = 0;
+
+function stopQrMedia() {
+  qrGeneration++;
+  clearInterval(qrTimer);
+  qrTimer = undefined;
+  qrExpiresAt = 0;
+  document.getElementById("enc-qr-view").hidden = true;
+  const qrImage = document.getElementById("enc-qr-image");
+  if (qrImage) qrImage.removeAttribute("src");
+  const video = document.getElementById("enc-qr-video");
+  if (cameraStream) cameraStream.getTracks().forEach((track) => track.stop());
+  cameraStream = undefined;
+  if (video) video.srcObject = null;
+  const scanner = document.getElementById("enc-qr-scanner");
+  if (scanner) scanner.hidden = true;
+}
+
 import { state, NOTES_PEER, displayName } from "./state.js";
 
 export function encIcon(method) {
@@ -87,10 +109,13 @@ export async function openEncPanel() {
     title.textContent = "Encryption — " + label;
   }
 
+  document.getElementById("enc-qr-tools").hidden = info.method !== "pre_shared_key";
+  stopQrMedia();
   document.getElementById("enc-panel").hidden = false;
 }
 
 export function closeEncPanel() {
+  stopQrMedia();
   document.getElementById("enc-panel").hidden = true;
 }
 
@@ -122,4 +147,85 @@ export async function generatePsk() {
   } catch (_) {
     /* ignore */
   }
+}
+
+export async function showPskQr() {
+  const hint = document.getElementById("enc-qr-hint");
+  const key = document.getElementById("enc-secret").value.trim();
+  if (!/^[0-9a-f]{64}$/i.test(key)) {
+    hint.textContent = "Enter a valid 64-character key first.";
+    return;
+  }
+  stopQrMedia();
+  try {
+    const svg = await invoke("generate_psk_qr_svg", { key });
+    const lifetime = Number(document.getElementById("enc-qr-lifetime").value);
+    qrExpiresAt = Date.now() + lifetime * 1000;
+    document.getElementById("enc-qr-image").src = "data:image/svg+xml," + encodeURIComponent(svg);
+    const view = document.getElementById("enc-qr-view");
+    const countdown = document.getElementById("enc-qr-countdown");
+    view.hidden = false;
+    const update = () => {
+      const remaining = Math.max(0, Math.ceil((qrExpiresAt - Date.now()) / 1000));
+      countdown.textContent = remaining ? `QR expires in ${remaining}s` : "QR expired";
+      if (!remaining) stopQrMedia();
+    };
+    update();
+    qrTimer = setInterval(update, 1000);
+  } catch (error) {
+    hint.textContent = String(error);
+  }
+}
+
+export async function scanPskQr() {
+  const hint = document.getElementById("enc-qr-hint");
+  if (!("BarcodeDetector" in window)) {
+    document.getElementById("enc-qr-file").click();
+    hint.textContent = "Choose an image containing a QR code.";
+    return;
+  }
+  try {
+    stopQrMedia();
+    const generation = qrGeneration;
+    cameraStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+    if (generation !== qrGeneration) { cameraStream.getTracks().forEach((track) => track.stop()); return; }
+    const video = document.getElementById("enc-qr-video");
+    video.srcObject = cameraStream;
+    await video.play();
+    document.getElementById("enc-qr-scanner").hidden = false;
+    const detector = new BarcodeDetector({ formats: ["qr_code"] });
+    hint.textContent = "Point the camera at the other device's QR code.";
+    const scan = async () => {
+      if (generation !== qrGeneration || !cameraStream) return;
+      try {
+        const [result] = await detector.detect(video);
+        if (result && /^[0-9a-f]{64}$/i.test(result.rawValue)) {
+          document.getElementById("enc-secret").value = result.rawValue;
+          document.getElementById("enc-method").value = "pre_shared_key";
+          document.getElementById("enc-secret-row").hidden = false;
+          hint.textContent = "Key scanned. Select Apply to use it.";
+          stopQrMedia();
+          return;
+        }
+      } catch (_) {}
+      if (generation === qrGeneration) requestAnimationFrame(scan);
+    };
+    requestAnimationFrame(scan);
+  } catch (error) {
+    hint.textContent = `Camera unavailable. ${error}`;
+  }
+}
+
+export async function scanPskQrFile(file) {
+  const hint = document.getElementById("enc-qr-hint");
+  try {
+    if (!("BarcodeDetector" in window)) throw new Error("QR image scanning is not supported on this device.");
+    const detector = new BarcodeDetector({ formats: ["qr_code"] });
+    const [result] = await detector.detect(await createImageBitmap(file));
+    if (!result || !/^[0-9a-f]{64}$/i.test(result.rawValue)) throw new Error("This image does not contain a valid ToChat key.");
+    document.getElementById("enc-secret").value = result.rawValue;
+    document.getElementById("enc-method").value = "pre_shared_key";
+    document.getElementById("enc-secret-row").hidden = false;
+    hint.textContent = "Key scanned. Select Apply to use it.";
+  } catch (error) { hint.textContent = String(error); }
 }

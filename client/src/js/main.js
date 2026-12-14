@@ -45,6 +45,9 @@ import {
   closeEncPanel,
   applyEncryption,
   generatePsk,
+  showPskQr,
+  scanPskQr,
+  scanPskQrFile,
 } from "./encryption.js";
 import { initTheme, cycleTheme } from "./theme.js";
 import { setupEvents, applyMyProfile } from "./events.js";
@@ -645,6 +648,14 @@ async function init() {
   document.getElementById("enc-cancel").onclick = closeEncPanel;
   document.getElementById("enc-apply").onclick = applyEncryption;
   document.getElementById("enc-gen").onclick = generatePsk;
+  document.getElementById("enc-qr-show").onclick = showPskQr;
+  document.getElementById("enc-qr-scan").onclick = scanPskQr;
+  document.getElementById("enc-qr-image-pick").onclick = () =>
+    document.getElementById("enc-qr-file").click();
+  document.getElementById("enc-qr-file").onchange = (event) => {
+    if (event.target.files?.[0]) void scanPskQrFile(event.target.files[0]);
+    event.target.value = "";
+  };
 
   document.addEventListener("click", (ev) => {
     const widget = document.getElementById("enc-widget");

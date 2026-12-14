@@ -1785,6 +1785,20 @@ pub async fn set_encryption(
 }
 
 #[tauri::command]
+pub fn generate_psk_qr_svg(key: String) -> Result<String, String> {
+    if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("invalid pre-shared key".into());
+    }
+    let code = qrcode::QrCode::new(key.as_bytes()).map_err(|_| "could not generate QR code")?;
+    Ok(code
+        .render::<qrcode::render::svg::Color>()
+        .min_dimensions(192, 192)
+        .dark_color(qrcode::render::svg::Color("#111111"))
+        .light_color(qrcode::render::svg::Color("#ffffff"))
+        .build())
+}
+
+#[tauri::command]
 pub fn generate_psk() -> String {
     // rand 0.10: OS entropy comes from `SysRng` (a `TryRng`); the old
     // `rand::rngs::OsRng` / `RngCore` names no longer exist.
