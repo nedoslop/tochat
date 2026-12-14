@@ -7,7 +7,6 @@ import {
   INITIAL_LIMIT,
   totalUnread,
   displayName,
-  deliveryRouteLabel,
   preserveDeliveryRoute,
 } from "./state.js";
 import { toast, extFromDataUrl } from "./utils.js";
@@ -260,16 +259,6 @@ function mergeSent(peerId, msg) {
 
 let sendingText = false;
 
-function showDirectDelivery(msg) {
-  if (msg.direct_delivery === "confirmed") {
-    const route = deliveryRouteLabel(msg.delivery_route);
-    toast(route ? `Delivered via ${route}.` : "Delivered directly.");
-  } else if (msg.direct_delivery === "unconfirmed") {
-    toast("Direct delivery could not be confirmed.");
-  } else if (msg.direct_delivery === "relayed") {
-    toast("Queued for server relay. Delivery is unconfirmed.");
-  }
-}
 
 export async function send() {
   if (state.currentPeer === null || sendingText) return;
@@ -303,7 +292,6 @@ export async function send() {
     renderSidebar();
     if (state.currentPeer === peer) {
       renderMessages();
-      showDirectDelivery(msg);
     }
   } catch (e) {
     if (state.sessionId === sessionId) toast("Send error: " + e);
@@ -330,7 +318,6 @@ export async function retryTextMessage(id) {
     mergeSent(peer, msg);
     if (state.currentPeer === peer) {
       renderMessages();
-      showDirectDelivery(msg);
     }
   } catch (e) {
     if (state.sessionId === sessionId) toast("Retry error: " + e);
