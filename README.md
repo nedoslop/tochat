@@ -1,9 +1,28 @@
-# Test server
+# ToChat
+
+ToChat uses a WebSocket server for accounts, chat requests, and peer
+discovery. Clients with the same **Pre-shared key** can exchange text and
+attachments through an encrypted peer connection after the server stops,
+while that connection stays live.
+
+## One-command VPS installation
+
+On a fresh Ubuntu 24.04 VPS, run this from your Mac or another machine with `curl`:
+
 ```sh
-cd server
-cargo run
+curl -fsSL https://raw.githubusercontent.com/nedoslop/tochat/feature/p2p/scripts/install-vps.sh | sudo bash -s -- YOUR_VPS_IPV4 YOUR_EMAIL feature/p2p
 ```
-# Test client
+
+Replace `YOUR_VPS_IPV4` and `YOUR_EMAIL`. Allow inbound TCP 80 and 443 in the
+VPS firewall and provider panel. The installer clones the selected branch,
+builds ToChat, configures systemd and Nginx, requests an IP certificate, and
+enables renewal. It does not configure coturn/STUN/TURN.
+
+## Test server
+```sh
+cargo run --locked --manifest-path server/Cargo.toml -- --host 127.0.0.1 --port 8080 --db tochat-test.db
+```
+## Test desktop client
 First install `tauri-cli`:
 ```sh
 cargo install tauri-cli --version "^2.0.0" --locked
@@ -13,7 +32,7 @@ Then run (set `__NV_DISABLE_EXPLICIT_SYNC`=`1` when using Linux + Wayland + NVID
 cd client
 cargo tauri dev
 ```
-# Test android
+## Test Android client
 Install Android Studio, Android NDK, JDK 17. Then add targets:
 ```sh
 rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
@@ -31,9 +50,10 @@ client from the `client` directory with `cargo tauri dev`. On Windows, use the
 **x64 Native Tools Command Prompt for VS** if your Rust toolchain uses MSVC.
 
 With the server running, sign in on both clients with different test
-accounts. Send a message from one account and accept the
-pending chat on the other. Open the chat menu (**⋮**) and
-start the same check on both devices within 15 seconds.
+accounts. Send a first message and accept the pending chat on the other
+device. Set the same **Pre-shared key** and open the chat on both devices for
+automatic discovery. For a development probe, open the chat menu (**⋮**) and
+run the same manual check on both devices within 15 seconds.
 
 ## Local network
 
@@ -41,7 +61,7 @@ Connect both devices to the same IPv4 network. Start ToChat on one of them
 from the repository root:
 
 ```sh
-cargo run --locked --manifest-path server/Cargo.toml -- --host 0.0.0.0 --port 8080
+cargo run --locked --manifest-path server/Cargo.toml -- --host 0.0.0.0 --port 8080 --db tochat-lan-test.db
 ```
 
 Set **Server URL** on both clients to the server's LAN address, for example
@@ -65,10 +85,10 @@ clients on a network that permits peer traffic and allow inbound UDP 39091
 on the private network if the client firewall blocks discovery. Discovery
 backs off while the peer is away and stops broadcasting after connection.
 
-For an offline check, prepare the chat key and restart the two clients.
-Sign in, leave both clients in Notes, and stop the test server. Open the
-keyed chat on both devices, wait for **Direct LAN · server disconnected**,
-and send new text in both directions.
+To test LAN discovery after a server shutdown, save the chat key and sign
+in on both devices. Leave both clients in Notes and stop the test server.
+Open the keyed chat on both devices, exchange new messages, and verify
+**Direct LAN** next to each delivered message.
 
 ## Route priority
 
@@ -130,7 +150,10 @@ If either side reports `no_udp_from_candidate` despite valid STUN replies
 and signal exchange, no peer datagram reached that side from the advertised
 IP. Try the check from the intended client networks before changing routes.
 
-## Connection check logs
+## Development connection logs
+
+These logs and manual checks belong to the development client. Use the
+delivery label beside each message when checking the release candidate.
 
 Run both clients with `cargo tauri dev` and compare the `[p2p ...]` lines in
 their terminals. For the Internet check, `stun=public_mapping_received`
@@ -232,19 +255,16 @@ Test text appears in a toast and is omitted from chat history.
 
 ## Keep chatting when the test server stops
 
-Start the local server from the LAN instructions and launch both clients
-with `cargo tauri dev`. Open the same chat with the same **Pre-shared key**.
-Run the encrypted LAN check on both clients and wait for `text=ready`.
-Send a message from each device and check for **Delivered via Direct LAN.** or **Delivered via Direct Internet.**
+Keep the chat open on both devices. Send a message in each direction and
+confirm **Direct LAN**, **Direct Internet**, or **TURN relay** next to it.
+Stop only the separate test ToChat server and leave coturn running for the
+TURN test. The clients should still show the open chat when the server
+disconnects. Exchange new text and attachments and verify their delivery
+labels and a single entry per message in history.
 
-Stop the test server with **Ctrl+C** in its own terminal. Both clients
-should stay signed in with the chat open and show **Direct LAN · server disconnected**.
-Send new text in both directions through the normal composer. The recipient
-should see each message once, and the sender should see **Delivered via Direct LAN.** or **Delivered via Direct Internet.**
-
-Choose **Log out** on one device. It should return to login. The other
-device should keep its local chat history and show **Server disconnected**
-when the direct session expires.
+On a shared network you can also open a previously keyed chat after the test
+server stops. Sign in first, leave both devices in Notes, stop the test server,
+then open that chat. Check **Direct LAN** on the first newly delivered message.
 
 ## Reconnect and retry
 
@@ -449,6 +469,21 @@ ToChat stores accounts and relationships on the VPS. Each client stores its
 history and chat keys in a local database scoped to the Server URL. Switching
 from an HTTP address to HTTPS opens a separate local database for that URL.
 
+### One-command ToChat VPS installation
+
+On a fresh Ubuntu 24.04 VPS, allow inbound TCP 80 and 443, then run the local
+installer from the repository checkout using the VPS public IPv4:
+
+```sh
+sudo bash scripts/install-vps.sh 78.17.209.195 admin@example.com feature/p2p
+```
+
+The installer clones the selected revision, builds the server, configures a
+loopback-only systemd service and Nginx, requests a short-lived Let's Encrypt
+certificate for the IP, enables automatic renewal and checks HTTPS. It does not
+configure coturn, STUN, or TURN. You can also run the script from a local checkout with the command shown
+at the top of this README.
+
 ### Deploy ToChat and TURN on a VPS
 
 This example runs Nginx, ToChat, and coturn on one Linux VPS. Replace
@@ -475,9 +510,10 @@ sudo install -m 0755 server/target/release/chat-server /usr/local/bin/tochat-ser
 ```
 
 Save the same single-line secret as coturn's `static-auth-secret` in
-`/etc/tochat/turn-secret` with root ownership and mode `0600`. The systemd
-service makes that secret available to its dynamic user. Use the existing unit
-name and database path when adapting this example.
+`/etc/tochat/turn-secret` with root ownership and mode `0600`. Save the unit
+example as `/etc/systemd/system/tochat.service` on a fresh install. The unit
+passes the secret to the dynamic service user. On an existing installation,
+use the deployed unit and its database path.
 
 ```ini
 [Unit]
@@ -535,12 +571,15 @@ server {
 }
 ```
 
-For an IP-only VPS, use the public IPv4 as the certificate identifier and as
-`server_name`. Let’s Encrypt issues short-lived IP certificates. Certbot 5.4
-or later supports validation through an Nginx webroot. Serve
-`/.well-known/acme-challenge/` from `/var/www/tochat-acme` on port 80. Enable
-Certbot's renewal timer and install a deploy hook that runs `nginx -t -q`
-followed by `systemctl reload nginx` on successful renewal. See the
+For an IP certificate, use the VPS public IPv4 in `server_name`. Let’s Encrypt
+IP certificates have a lifetime of about six days, so automated renewal and a
+web-server reload hook are required. Certbot 5.4 or later supports IP issuance
+with the webroot authenticator. The Nginx installer plugin does not issue IP
+certificates. Serve `/.well-known/acme-challenge/` from
+`/var/www/tochat-acme` on port 80, then request the certificate with
+`certbot certonly --preferred-profile shortlived --webroot --webroot-path
+/var/www/tochat-acme --ip-address 203.0.113.10`. Configure a Certbot deploy
+hook to run `nginx -t -q` and `systemctl reload nginx`. See the
 [Let's Encrypt IP certificate instructions](https://letsencrypt.org/2026/03/11/shorter-certs-certbot).
 
 ```nginx
@@ -577,9 +616,57 @@ systemctl is-active tochat nginx
 sudo journalctl -u tochat -u nginx -n 50
 ```
 
-An external GET to HTTPS `/login`
-returns HTTP 400 without a WebSocket upgrade. Sign in with a test account from
-another network to verify the authenticated WebSocket path.
+An external GET to HTTPS `/login` returns HTTP 400 without a WebSocket
+upgrade. From another machine, verify the certificate and then sign in with
+a test account to verify the authenticated WebSocket path.
+
+```sh
+curl -sS -o /dev/null -w '%{http_code}\n' https://chat.example.com/login
+```
+
+### Update an existing VPS deployment
+
+Build the new binary from the chosen Git commit in a separate directory while
+the service runs. From that checkout on the VPS, record the commit and check
+the binary before installing it.
+
+```sh
+git rev-parse HEAD
+cargo build --locked --release --manifest-path server/Cargo.toml -j 1
+file server/target/release/chat-server
+server/target/release/chat-server --version
+```
+
+Use the database path from the existing service. SQLite's `.backup` command
+takes a consistent copy of a live database, including committed WAL changes.
+Keep the backup directory restricted because it contains account data.
+
+```sh
+backup="/var/backups/tochat/$(date -u +%Y%m%dT%H%M%SZ)"
+sudo install -d -m 0700 /var/backups/tochat "$backup"
+sudo sqlite3 /var/lib/tochat/chat.db ".backup '$backup/chat.db'"
+sudo sqlite3 -readonly "$backup/chat.db" 'PRAGMA quick_check;'
+sudo cp -p /usr/local/bin/tochat-server "$backup/tochat-server"
+```
+
+When the backup check returns `ok`, replace the binary on the same filesystem
+and restart the existing ToChat unit against its configured database.
+
+```sh
+sudo install -m 0755 server/target/release/chat-server /usr/local/bin/tochat-server.new
+sudo mv -fT /usr/local/bin/tochat-server.new /usr/local/bin/tochat-server
+sudo systemctl restart tochat
+systemctl is-enabled tochat
+systemctl is-active tochat
+sudo journalctl -u tochat -n 25 --no-pager
+```
+
+Repeat the external HTTPS check and sign in. To verify the file relay, use
+two updated clients with an established test chat and WebSocket as the
+available route. Send a test file larger than 16 MiB and compare the SHA-256
+of the sent and received copies. If the upgrade fails and the database
+schema is compatible with the previous binary, install the backed-up
+binary with the same atomic replacement and restart.
 
 ### Automatic TURN credentials
 
@@ -600,14 +687,49 @@ appears once in history.
 
 ## Release preparation
 
-Development builds log P2P probes, session changes, and per-message delivery
-fingerprints for testing. Release builds omit those diagnostics and the
-fingerprint calculation. The chat still shows the route, delivery confirmation,
-and manual connection-check result.
+Use the pre-release client for the final desktop checks. It shows the delivery
+route beside messages. This development branch also has manual probes, test
+text, and detailed P2P logs for investigating failures.
 
-Build each desktop package with `cargo tauri build` from the `client` directory.
-Repeat the two-device LAN, direct Internet, and TURN checks with the packaged
-clients. Check text and file delivery after stopping the separate test ToChat.
-Verify automatic reconnect after a network change, LAN preference after
-returning to Wi-Fi, Pending refresh, and sign-out. Test an older client against
-the new build, including an attachment over WebSocket.
+Build both desktop packages from the same commit, using each platform's
+native toolchain. On macOS, run from the repository root:
+
+```sh
+cd client
+cargo tauri build --bundles app -- --locked
+```
+
+On Windows, run from the repository root in an x64 Visual Studio developer
+prompt with the MSVC Rust toolchain:
+
+```bat
+cd client
+build_release.bat --bundles nsis -- --locked
+```
+
+The macOS app and Windows installer are placed under
+`client/src-tauri/target/release/bundle/`. If the macOS test bundle fails
+signature verification, sign the local copy ad hoc from the repository root:
+
+```sh
+codesign --force --sign - --timestamp=none client/src-tauri/target/release/bundle/macos/chat.app
+codesign --verify --deep --strict client/src-tauri/target/release/bundle/macos/chat.app
+```
+
+Use an isolated test server with its own database for shutdown checks. The
+[GitHub release workflow](.github/workflows/release.yml) uploads the Windows
+portable executable, Android APK, and server archives. Attach the macOS
+package and Windows installer separately if releasing those artifacts.
+
+Before publishing, verify:
+
+- Text and attachments in both directions on Mac and Windows after stopping
+  the test server, first on LAN, then through direct Internet and TURN.
+  Compare attachment checksums and verify one history entry per message.
+- Automatic reconnect over Wi-Fi → hotspot → Wi-Fi, LAN preference after
+  returning to Wi-Fi, live Pending updates, sign-out, and blocking.
+- Attachment cancellation and retry after losing a route, plus WebSocket
+  delivery to an older client. Send a file larger than 16 MiB through
+  each available route.
+- Delivery labels next to messages and absence of P2P debug output in the
+  packaged apps.
