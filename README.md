@@ -7,16 +7,28 @@ while that connection stays live.
 
 ## One-command VPS installation
 
-On a fresh Ubuntu 24.04 VPS, run this from your Mac or another machine with `curl`:
+On Ubuntu 24.04, run this from your Mac or another machine with `curl` and
+`ssh`. The script is copied to the VPS and started as a transient systemd job,
+so the installation and release build continue if the SSH session closes. You
+can rerun the same command after an interrupted installation; it resumes from
+existing source and build artifacts, keeps the database path and TURN secret,
+and skips a build when the installed revision is already current:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/nedoslop/tochat/feature/p2p/scripts/install-vps.sh | sudo bash -s -- YOUR_VPS_IPV4 YOUR_EMAIL feature/p2p
+curl -fsSL https://raw.githubusercontent.com/nedoslop/tochat/feature/p2p/scripts/install-vps.sh | ssh root@YOUR_VPS_IPV4 'cat > /root/tochat-install-vps.sh' && ssh root@YOUR_VPS_IPV4 'chmod 700 /root/tochat-install-vps.sh && systemd-run --no-block --collect --unit=tochat-install /root/tochat-install-vps.sh YOUR_VPS_IPV4 YOUR_EMAIL feature/p2p'
 ```
 
-Replace `YOUR_VPS_IPV4` and `YOUR_EMAIL`. Allow inbound TCP 80 and 443 in the
-VPS firewall and provider panel. The installer clones the selected branch,
-builds ToChat, configures systemd and Nginx, requests an IP certificate, and
-enables renewal. It does not configure coturn/STUN/TURN.
+Replace `YOUR_VPS_IPV4` and `YOUR_EMAIL`. The installer clones or updates the
+selected branch, builds ToChat with one Cargo job only when needed, preserves
+the existing SQLite database and TURN secret, configures ToChat and coturn
+services, Nginx, an IP certificate, and certificate renewal. Coturn serves
+STUN and TURN on UDP 3479 with relay ports UDP 49300–49331. It adds these rules
+to UFW only when UFW is already enabled; also allow inbound TCP 80/443 and UDP
+3479/49300–49331 in the VPS provider firewall. Check the log at
+`/var/log/tochat-install.log` or `journalctl -u tochat-install` if an
+invocation stops, then rerun the command.
+The installer leaves unrelated Nginx sites and coturn configs untouched and
+stops with an explanation if a conflicting service owns a required port.
 
 ## Test server
 ```sh
@@ -471,18 +483,19 @@ from an HTTP address to HTTPS opens a separate local database for that URL.
 
 ### One-command ToChat VPS installation
 
-On a fresh Ubuntu 24.04 VPS, allow inbound TCP 80 and 443, then run the local
-installer from the repository checkout using the VPS public IPv4:
+Use the command at the top of this README for a fresh or interrupted install.
+It is safe to rerun: package installation, Certbot, and systemd enablement are
+idempotent; the installer reuses the checkout, Cargo cache, database path, and
+TURN secret. When updating a database to a different source revision, it first
+creates and verifies a SQLite backup in `/var/backups/tochat/`. A failed Snap
+operation is retried after restarting snapd. The installer writes its progress
+to `/var/log/tochat-install.log`.
 
-```sh
-sudo bash scripts/install-vps.sh 78.17.209.195 admin@example.com feature/p2p
-```
-
-The installer clones the selected revision, builds the server, configures a
-loopback-only systemd service and Nginx, requests a short-lived Let's Encrypt
-certificate for the IP, enables automatic renewal and checks HTTPS. It does not
-configure coturn, STUN, or TURN. You can also run the script from a local checkout with the command shown
-at the top of this README.
+The server URL is `https://YOUR_VPS_IPV4`. ToChat listens only on
+`127.0.0.1:18080`; Nginx serves HTTPS/WSS on TCP 443. Coturn serves both STUN
+and TURN on UDP 3479, with relay allocations on UDP 49300–49331. The client
+receives TURN credentials from ToChat over WSS. The same protected shared
+secret configures coturn and the ToChat credential issuer.
 
 ### Deploy ToChat and TURN on a VPS
 
@@ -497,8 +510,8 @@ allocation quotas and restrict relay peers to the addresses in your deployment.
 | TCP 80 | ACME HTTP challenge, when using an HTTP-validated certificate |
 | TCP 8080 | Optional legacy HTTP and WebSocket on Nginx |
 | TCP 18080 | ToChat backend bound to `127.0.0.1` |
-| UDP 3478 | STUN |
-| UDP 3479, 49300–49331 | TURN listener and relay sockets |
+| UDP 3479 | Coturn STUN and TURN listener |
+| UDP 49300–49331 | TURN relay sockets |
 
 Build the release from the intended revision, then install it on the VPS.
 When updating an existing deployment, back up SQLite and keep the service's
@@ -525,7 +538,7 @@ Type=exec
 DynamicUser=yes
 StateDirectory=tochat
 LoadCredential=turn-secret:/etc/tochat/turn-secret
-ExecStart=/usr/local/bin/tochat-server --host 127.0.0.1 --port 18080 --db /var/lib/tochat/chat.db --stun-server 203.0.113.10:3478 --turn-server 203.0.113.10:3479 --turn-relay-min 49300 --turn-relay-max 49331 --turn-secret-file %d/turn-secret
+ExecStart=/usr/local/bin/tochat-server --host 127.0.0.1 --port 18080 --db /var/lib/tochat/chat.db --stun-server 203.0.113.10:3479 --turn-server 203.0.113.10:3479 --turn-relay-min 49300 --turn-relay-max 49331 --turn-secret-file %d/turn-secret
 Restart=always
 RestartSec=5s
 
