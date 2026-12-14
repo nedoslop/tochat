@@ -39,6 +39,8 @@ async-trait = "0.1"
 turn = "0.17.3"
 webrtc-util = { version = "0.17.1", default-features = false, features = ["conn"] }
 qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+rqrr = "0.10"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }

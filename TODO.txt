@@ -1,11 +1,22 @@
+P2P release verification
+[ ] Build and open the macOS and Windows packages from the pre-release revision.
+[ ] Verify offline text and file delivery on both devices over LAN, direct Internet, and TURN. Check delivery labels and attachment checksums.
+[ ] Verify Wi-Fi/hotspot reconnect, LAN priority after returning to Wi-Fi, Pending on both devices, and WebSocket fallback to an older client.
+[ ] Verify cancellation and route recovery during an attachment transfer, including a file larger than 16 MiB through TURN and WebSocket.
+[ ] Publish only after the desktop scenarios pass.
+
+Later work
+[ ] Resume interrupted attachments from a saved offset.
 [ ] Client: ensure new icon is updated everywhere
-[ ] Client: fix theme chaging when running multiple instances on the same PC (theme changes partially) + fix selected white theme at startup when system theme is dark (win32)
-
-
-
-[ ] TURN: test on separate macOS and Windows devices with direct UDP blocked.
+[ ] Client: fix theme changing when running multiple instances on the same PC (theme changes partially) + fix selected white theme at startup when system theme is dark (win32)
 
 (Implemented)
+ [x] Large files: disk-backed streaming with up to 16 MiB per direct part and bounded WebSocket relay blocks.
+ [x] Release candidate: remove manual P2P probes and debug output. Display the route beside each delivered message.
+ [x] Pending: push updates to every online session and send the current list after sign-in.
+ [x] P2P attachments: encrypted transfer, integrity check before receipt, cancel, and retry with the same message ID.
+ [x] P2P attachment recovery: wait briefly for a replacement route and retry the whole file.
+ [x] Reconnect: keep an open chat while its direct session lives and restore WebSocket after a network change.
  [x] TURN: validate automatic credentials on a VPS with a trusted HTTPS/WSS endpoint.
  [x] TURN: issue and renew short-lived credentials for authenticated WSS sessions behind the TLS proxy.
  [x] TURN: negotiate the encrypted relay for opt-in clients with a keyed chat and prefer ready direct paths.

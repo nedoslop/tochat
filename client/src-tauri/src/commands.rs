@@ -1785,11 +1785,52 @@ pub async fn set_encryption(
 }
 
 #[tauri::command]
-pub fn generate_psk_qr_svg(key: String) -> Result<String, String> {
-    if key.len() != 64 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("invalid pre-shared key".into());
+pub fn scan_psk_qr_image(image_base64: String) -> Result<String, String> {
+    use base64::Engine;
+    if image_base64.len() > 14 * 1024 * 1024 {
+        return Err("QR image is too large".into());
     }
-    let code = qrcode::QrCode::new(key.as_bytes()).map_err(|_| "could not generate QR code")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(image_base64)
+        .map_err(|_| "invalid image data")?;
+    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .map_err(|_| "could not read image")?;
+    let (width, height) = reader
+        .into_dimensions()
+        .map_err(|_| "could not read image")?;
+    if width > 8192 || height > 8192 || u64::from(width) * u64::from(height) > 40_000_000 {
+        return Err("QR image dimensions are too large".into());
+    }
+    let image = image::load_from_memory(&bytes)
+        .map_err(|_| "could not read image")?
+        .to_luma8();
+    let mut image = rqrr::PreparedImage::prepare(image);
+    for grid in image.detect_grids() {
+        if let Ok((_, payload)) = grid.decode() {
+            if payload.starts_with("tochat-psk:v1:") {
+                return Ok(payload);
+            }
+        }
+    }
+    Err("no ToChat QR code found in image".into())
+}
+
+#[tauri::command]
+pub fn generate_psk_qr_svg(payload: String) -> Result<String, String> {
+    let Some((expires, key)) = payload
+        .strip_prefix("tochat-psk:v1:")
+        .and_then(|value| value.split_once(':'))
+    else {
+        return Err("invalid QR payload".into());
+    };
+    if expires.parse::<u64>().is_err()
+        || key.len() != 64
+        || !key.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("invalid QR payload".into());
+    }
+    let code = qrcode::QrCode::new(payload.as_bytes()).map_err(|_| "could not generate QR code")?;
     Ok(code
         .render::<qrcode::render::svg::Color>()
         .min_dimensions(192, 192)

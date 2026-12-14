@@ -12,6 +12,12 @@ let cameraStream;
 let qrExpiresAt = 0;
 let qrGeneration = 0;
 
+function readQrKey(value) {
+  const match = /^tochat-psk:v1:(\d+):([0-9a-f]{64})$/i.exec(value);
+  if (!match || Number(match[1]) <= Math.floor(Date.now() / 1000)) return null;
+  return match[2];
+}
+
 function stopQrMedia() {
   qrGeneration++;
   clearInterval(qrTimer);
@@ -158,9 +164,10 @@ export async function showPskQr() {
   }
   stopQrMedia();
   try {
-    const svg = await invoke("generate_psk_qr_svg", { key });
     const lifetime = Number(document.getElementById("enc-qr-lifetime").value);
     qrExpiresAt = Date.now() + lifetime * 1000;
+    const payload = `tochat-psk:v1:${Math.floor(qrExpiresAt / 1000)}:${key}`;
+    const svg = await invoke("generate_psk_qr_svg", { payload });
     document.getElementById("enc-qr-image").src = "data:image/svg+xml," + encodeURIComponent(svg);
     const view = document.getElementById("enc-qr-view");
     const countdown = document.getElementById("enc-qr-countdown");
@@ -199,8 +206,9 @@ export async function scanPskQr() {
       if (generation !== qrGeneration || !cameraStream) return;
       try {
         const [result] = await detector.detect(video);
-        if (result && /^[0-9a-f]{64}$/i.test(result.rawValue)) {
-          document.getElementById("enc-secret").value = result.rawValue;
+        const key = result && readQrKey(result.rawValue);
+        if (key) {
+          document.getElementById("enc-secret").value = key;
           document.getElementById("enc-method").value = "pre_shared_key";
           document.getElementById("enc-secret-row").hidden = false;
           hint.textContent = "Key scanned. Select Apply to use it.";
@@ -219,13 +227,45 @@ export async function scanPskQr() {
 export async function scanPskQrFile(file) {
   const hint = document.getElementById("enc-qr-hint");
   try {
-    if (!("BarcodeDetector" in window)) throw new Error("QR image scanning is not supported on this device.");
-    const detector = new BarcodeDetector({ formats: ["qr_code"] });
-    const [result] = await detector.detect(await createImageBitmap(file));
-    if (!result || !/^[0-9a-f]{64}$/i.test(result.rawValue)) throw new Error("This image does not contain a valid ToChat key.");
-    document.getElementById("enc-secret").value = result.rawValue;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let binary = "";
+    for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+    }
+    const payload = await invoke("scan_psk_qr_image", { imageBase64: btoa(binary) });
+    const key = readQrKey(payload);
+    if (!key) throw new Error("This QR is invalid or has expired.");
+    document.getElementById("enc-secret").value = key;
     document.getElementById("enc-method").value = "pre_shared_key";
     document.getElementById("enc-secret-row").hidden = false;
     hint.textContent = "Key scanned. Select Apply to use it.";
   } catch (error) { hint.textContent = String(error); }
+}
+
+
+export async function copyPskQrImage() {
+  const hint = document.getElementById("enc-qr-hint");
+  if (Date.now() >= qrExpiresAt) {
+    hint.textContent = "Generate a QR code before copying it.";
+    stopQrMedia();
+    return;
+  }
+  try {
+    if (!navigator.clipboard?.write || !window.ClipboardItem) {
+      throw new Error("Image clipboard is unavailable in this app window.");
+    }
+    const image = document.getElementById("enc-qr-image");
+    await image.decode();
+    const canvas = document.createElement("canvas");
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    canvas.getContext("2d").drawImage(image, 0, 0);
+    const png = await new Promise((resolve, reject) =>
+      canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("Could not convert QR image.")), "image/png"),
+    );
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+    hint.textContent = "QR image copied.";
+  } catch (error) {
+    hint.textContent = `Could not copy QR image. ${error}`;
+  }
 }

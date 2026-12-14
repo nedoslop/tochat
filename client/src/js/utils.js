@@ -7,10 +7,47 @@ export function escapeHtml(text) {
 }
 
 let toastTimer = null;
+
+const ERROR_MESSAGES = {
+  unauthorized: "Sign-in failed. Check the server address and account details.",
+  conflict: "That username is already taken.",
+  "invalid credentials": "Username or password is incorrect.",
+  "invalid password": "Password is incorrect.",
+  "unknown user": "That account could not be found.",
+  "server disconnected": "The server connection was lost. Reconnecting…",
+  "request failed": "The request could not be completed. Check your connection and try again.",
+};
+
+export function formatError(error) {
+  let message = error instanceof Error ? error.message : String(error ?? "");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const trimmed = message.trim();
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("\"{")) break;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") message = parsed;
+      else if (parsed && typeof parsed === "object") {
+        const detail = parsed.message ?? parsed.msg ?? parsed.error_description ?? parsed.error;
+        if (typeof detail === "string") {
+          const mapped = ERROR_MESSAGES[detail.toLowerCase()];
+          message = mapped ?? detail;
+        } else message = "The request could not be completed. Check your connection and try again.";
+      }
+    } catch (_) {
+      break;
+    }
+  }
+  message = message.replace(/^Error:\s*/i, "").trim();
+  if (!message || message.startsWith("{") || message.startsWith("[")) {
+    return "The request could not be completed. Check your connection and try again.";
+  }
+  return message;
+}
+
 export function toast(text, ms = 3500) {
   const t = document.getElementById("toast");
   if (!t) return;
-  t.textContent = text;
+  t.textContent = formatError(text);
   t.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {

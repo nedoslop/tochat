@@ -48,6 +48,7 @@ import {
   showPskQr,
   scanPskQr,
   scanPskQrFile,
+  copyPskQrImage,
 } from "./encryption.js";
 import { initTheme, cycleTheme } from "./theme.js";
 import { setupEvents, applyMyProfile } from "./events.js";
@@ -644,11 +645,14 @@ async function init() {
       ev.target.value === "none";
     document.getElementById("enc-gen").hidden =
       ev.target.value !== "pre_shared_key";
+    document.getElementById("enc-qr-tools").hidden =
+      ev.target.value !== "pre_shared_key";
   };
   document.getElementById("enc-cancel").onclick = closeEncPanel;
   document.getElementById("enc-apply").onclick = applyEncryption;
   document.getElementById("enc-gen").onclick = generatePsk;
   document.getElementById("enc-qr-show").onclick = showPskQr;
+  document.getElementById("enc-qr-copy").onclick = copyPskQrImage;
   document.getElementById("enc-qr-scan").onclick = scanPskQr;
   document.getElementById("enc-qr-image-pick").onclick = () =>
     document.getElementById("enc-qr-file").click();

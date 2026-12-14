@@ -369,7 +369,7 @@ function messageTimeLabel(message, deleted = false) {
   const label = route ? `${time} · ${route}` : time;
   if (message.direction !== "out") return label;
   if (message.delivery_route === "server") {
-    return message.read ? label + "  ✓✓" : label + " · Queued";
+    return label + (message.read ? "  ✓✓" : "  ✓");
   }
   if (message.direct_pending) return label + " · Unconfirmed";
   return label + (message.read ? "  ✓✓" : "  ✓");
