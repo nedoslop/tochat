@@ -13,7 +13,7 @@ pub const PART_BYTES: u64 = 16 * 1024 * 1024;
 pub const DIRECT_BLOCK: usize = 16 * 1024;
 pub const RELAY_BLOCK: usize = 64 * 1024;
 pub const RELAY_WINDOW_BLOCKS: usize = 4;
-pub const UPLOAD_BLOCK: usize = 256 * 1024;
+pub const UPLOAD_BLOCK: usize = 512 * 1024;
 
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct FileInfo {

@@ -408,7 +408,7 @@ export async function sendAudio(dataUrl, originalName) {
   await sendMedia("audio", payload);
 }
 
-const UPLOAD_BLOCK = 256 * 1024;
+const UPLOAD_BLOCK = 512 * 1024;
 const LEGACY_NOTES_LIMIT = 16 * 1024 * 1024;
 
 function fileDataUrl(blob) {
