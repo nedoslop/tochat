@@ -613,6 +613,7 @@ async fn send_legacy_file(
         ts: message.ts,
         kind: MessageKind::File,
         payload,
+        encrypted: false,
     })
     .map_err(|_| "Server disconnected".into())
 }

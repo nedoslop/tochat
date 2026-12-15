@@ -325,6 +325,15 @@ function installScrollPagination() {
 }
 
 async function init() {
+  try {
+    const savedServer = localStorage.getItem("tochat.lastServerUrl");
+    if (savedServer) {
+      const url = new URL(savedServer);
+      if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password) {
+        document.getElementById("base-url").value = savedServer;
+      }
+    }
+  } catch (_) {}
   await initTheme();
   document.getElementById("theme-btn").onclick = cycleTheme;
   document.getElementById("theme-btn-login").onclick = cycleTheme;

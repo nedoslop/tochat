@@ -59,6 +59,10 @@ impl EncryptionMap {
     pub fn cipher(&self, peer_id: i64) -> Option<&dyn Cipher> {
         self.ciphers.get(&peer_id).map(|b| b.as_ref())
     }
+
+    pub fn is_encrypted(&self, peer_id: i64) -> bool {
+        self.cipher(peer_id).is_some()
+    }
 }
 
 impl Default for EncryptionMap {

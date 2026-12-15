@@ -418,6 +418,15 @@ impl Database {
         Ok(())
     }
 
+    pub async fn mark_server_delivery_failed(&self, peer: i64, id: &str) {
+        let conn = self.conn.lock().await;
+        let _ = conn.execute(
+            "UPDATE messages SET delivery_route = NULL, direct_pending = 1
+             WHERE peer_id = ?1 AND id = ?2 AND direction = 'out'",
+            params![peer, id],
+        );
+    }
+
     pub async fn confirm_direct_delivery(
         &self,
         peer: i64,

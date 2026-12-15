@@ -814,6 +814,7 @@ async fn relay_saved_message(
         ts: message.ts,
         kind: kind_from_str(&message.kind),
         payload,
+        encrypted: true,
     })
     .map_err(|_| "connection closed".into())
 }
@@ -1243,6 +1244,7 @@ async fn send_outgoing(
 ) -> Result<(), String> {
     let db = state.active_db().await?;
     let tx = server_sender(state).await?;
+    let encrypted = state.encryption.read().await.is_encrypted(to);
     let wire_payload = state.encrypt_for_wire(to, plaintext).await?;
     db.upsert_message(
         to,
@@ -1272,6 +1274,7 @@ async fn send_outgoing(
             ts,
             kind,
             payload: wire_payload,
+            encrypted,
         }
     };
     tx.send(msg).map_err(|_| "connection closed".to_string())?;

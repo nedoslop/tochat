@@ -18,8 +18,9 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream};
 use crate::db::Database;
 use crate::p2p::TurnAccess;
 use crate::protocol::{
-    ClientMsg, ServerMsg, TurnEndpoint, TurnGrant, UserStatus, FILE_STREAM_HEADER, P2P_VERSION,
-    P2P_VERSION_HEADER, TURN_CAPABILITY_HEADER, TURN_CREDENTIALS_HEADER,
+    ClientMsg, ServerMsg, TurnEndpoint, TurnGrant, UserStatus, FILE_STREAM_HEADER,
+    OFFLINE_QUEUE_HEADER, P2P_VERSION, P2P_VERSION_HEADER, TURN_CAPABILITY_HEADER,
+    TURN_CREDENTIALS_HEADER,
 };
 use crate::state::{user_db_path, AppState, Me, WsSession};
 
@@ -234,6 +235,9 @@ async fn authenticate(credentials: &Credentials) -> Result<Authenticated, Connec
         request
             .headers_mut()
             .insert(FILE_STREAM_HEADER, HeaderValue::from_static("1"));
+        request
+            .headers_mut()
+            .insert(OFFLINE_QUEUE_HEADER, HeaderValue::from_static("1"));
         if credentials.turn_enabled {
             request
                 .headers_mut()

@@ -10,6 +10,7 @@ pub const P2P_VERSION: u16 = 1;
 
 pub const TURN_CAPABILITY_HEADER: &str = "x-tochat-turn";
 pub const TURN_CREDENTIALS_HEADER: &str = "x-tochat-turn-credentials";
+pub const OFFLINE_QUEUE_HEADER: &str = "x-tochat-offline-queue";
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 pub struct TurnEndpoint {
@@ -136,6 +137,8 @@ pub enum ClientMsg {
         ts: i64,
         kind: MessageKind,
         payload: String,
+        #[serde(default)]
+        encrypted: bool,
     },
     Edit {
         to: i64,
@@ -187,6 +190,9 @@ pub enum ClientMsg {
     ReadReceipt {
         to: i64,
         up_to_ts: i64,
+    },
+    AckDelivery {
+        queue_id: i64,
     },
     GetProfile {
         username: String,
@@ -261,6 +267,13 @@ pub enum ServerMsg {
         edit_ts: i64,
         kind: MessageKind,
         payload: String,
+        #[serde(default)]
+        queue_id: Option<i64>,
+    },
+    SendRejected {
+        id: String,
+        to: i64,
+        reason: String,
     },
     NoteMessage {
         id: String,
@@ -309,4 +322,24 @@ pub enum ServerMsg {
         #[serde(default)]
         avatar: Option<String>,
     },
+}
+
+#[cfg(test)]
+mod offline_delivery_compat_tests {
+    use super::ServerMsg;
+
+    #[test]
+    fn messages_from_older_servers_still_decode_without_queue_ids() {
+        let message: ServerMsg = serde_json::from_value(serde_json::json!({
+            "type": "message",
+            "id": "legacy-id",
+            "from": 7,
+            "ts": 1,
+            "edit_ts": 1,
+            "kind": "text",
+            "payload": "legacy-payload"
+        }))
+        .unwrap();
+        assert!(matches!(message, ServerMsg::Message { queue_id: None, .. }));
+    }
 }

@@ -161,8 +161,9 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64
             edit_ts,
             kind,
             payload,
+            queue_id,
         } => {
-            handle_incoming(
+            let stored = handle_incoming(
                 state,
                 id,
                 from,
@@ -170,8 +171,32 @@ async fn handle_server_msg(state: &Arc<AppState>, sm: ServerMsg, session_id: u64
                 edit_ts,
                 kind.as_str().to_string(),
                 payload,
+                queue_id,
             )
             .await;
+            if stored {
+                if let Some(queue_id) = queue_id {
+                    let tx = state
+                        .ws
+                        .lock()
+                        .await
+                        .as_ref()
+                        .filter(|session| session.id == session_id)
+                        .map(|session| session.tx.clone());
+                    if let Some(tx) = tx {
+                        let _ = tx.send(ClientMsg::AckDelivery { queue_id });
+                    }
+                }
+            }
+        }
+        ServerMsg::SendRejected { id, to, reason } => {
+            if let Ok(db) = state.active_db().await {
+                db.mark_server_delivery_failed(to, &id).await;
+            }
+            let _ = state.app.emit(
+                "delivery-failed",
+                json!({ "id": id, "peer": to, "reason": reason }),
+            );
         }
         ServerMsg::NoteMessage {
             id,
@@ -343,7 +368,8 @@ async fn handle_incoming(
     edit_ts: i64,
     kind: String,
     payload: String,
-) {
+    queue_id: Option<i64>,
+) -> bool {
     let (stored, is_plaintext) = state.decode_from_wire(from, &payload).await;
     let mut message = LocalMsg {
         id,
@@ -360,14 +386,19 @@ async fn handle_incoming(
     if let Ok(db) = state.active_db().await {
         match db.store_relay_message(from, &message).await {
             Ok(Some(saved)) => message = saved,
-            Ok(None) => return,
+            // A duplicate is already durable in this client's history.
+            Ok(None) => return true,
+            Err(_) if queue_id.is_some() => return false,
             Err(_) => {}
         }
+    } else if queue_id.is_some() {
+        return false;
     }
     if message.kind == "file" && message.payload.is_empty() {
         crate::file_transfer::remove_local_file(state, from, &message.id, false).await;
     }
     publish_incoming(state, from, &message).await;
+    true
 }
 
 pub(crate) async fn publish_incoming(state: &Arc<AppState>, from: i64, message: &LocalMsg) {

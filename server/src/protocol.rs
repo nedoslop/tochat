@@ -11,6 +11,7 @@ pub const P2P_VERSION: u16 = 1;
 
 pub const TURN_CAPABILITY_HEADER: &str = "x-tochat-turn";
 pub const TURN_CREDENTIALS_HEADER: &str = "x-tochat-turn-credentials";
+pub const OFFLINE_QUEUE_HEADER: &str = "x-tochat-offline-queue";
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize)]
 pub struct TurnEndpoint {
@@ -180,6 +181,9 @@ pub enum ClientMsg {
         #[serde(default)]
         kind: MessageKind,
         payload: String,
+        /// True only when the payload was encrypted by the chat's E2E cipher.
+        #[serde(default)]
+        encrypted: bool,
     },
     Edit {
         to: i64,
@@ -230,6 +234,9 @@ pub enum ClientMsg {
     ReadReceipt {
         to: i64,
         up_to_ts: i64,
+    },
+    AckDelivery {
+        queue_id: i64,
     },
     GetProfile {
         username: String,
@@ -316,6 +323,13 @@ pub enum ServerMsg {
         edit_ts: i64,
         kind: MessageKind,
         payload: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        queue_id: Option<i64>,
+    },
+    SendRejected {
+        id: String,
+        to: i64,
+        reason: String,
     },
     NoteMessage {
         id: String,

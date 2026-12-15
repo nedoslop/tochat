@@ -12,6 +12,7 @@ pub struct OnlineSession {
     pub status: UserStatus,
     pub p2p_version: Option<u16>,
     pub turn_ready: bool,
+    pub offline_queue: bool,
     pub stream_tx: Option<mpsc::Sender<ServerMsg>>,
 }
 
@@ -42,6 +43,17 @@ impl AppState {
         self.online
             .get(&user_id)
             .map(|v| v.iter().any(|s| !s.tx.is_closed()))
+            .unwrap_or(false)
+    }
+
+    pub fn has_offline_queue_session(&self, user_id: i64) -> bool {
+        self.online
+            .get(&user_id)
+            .map(|sessions| {
+                sessions
+                    .iter()
+                    .any(|session| session.offline_queue && !session.tx.is_closed())
+            })
             .unwrap_or(false)
     }
 

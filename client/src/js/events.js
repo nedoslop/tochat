@@ -560,6 +560,22 @@ export async function setupEvents() {
     toast(msg);
   });
 
+  await listen("delivery-failed", ({ payload }) => {
+    const peer = Number(payload.peer);
+    const message = state.msgCache[peer]?.find((item) => item.id === payload.id);
+    if (message) {
+      message.delivery_route = null;
+      message.direct_pending = true;
+    }
+    if (state.currentPeer === peer) renderMessages();
+    const reason = {
+      encryption_required: "Offline delivery requires chat encryption. Set the same key on both devices and retry.",
+      queue_unavailable: "Offline message queue is full or the message is too large. Retry later.",
+      storage_error: "The server could not save this offline message. Retry later.",
+    }[payload.reason] || "The server did not queue this message. Retry it.";
+    toast(reason);
+  });
+
   await listen("in-app-notification", (e) => {
     if (state.currentPeer === e.payload.peer) return;
     showInAppBanner(e.payload.title, e.payload.body, e.payload.peer);
