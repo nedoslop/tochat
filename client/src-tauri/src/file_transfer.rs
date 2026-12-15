@@ -19,7 +19,7 @@ use crate::protocol::{ClientMsg, MessageKind, MAX_STREAM_MESSAGE_BYTES};
 use crate::state::{user_db_path, ActiveFileSend, AppState};
 use crate::stream_file::{
     decode_block, file_path, FileInfo, FileSink, PartialFile, StreamFrame, StreamPacket,
-    DIRECT_BLOCK, PART_BYTES, RELAY_BLOCK, UPLOAD_BLOCK,
+    DIRECT_BLOCK, PART_BYTES, RELAY_BLOCK, RELAY_WINDOW_BLOCKS, UPLOAD_BLOCK,
 };
 use crate::util::{now_ms, random_id};
 use crate::ws;
@@ -507,6 +507,7 @@ async fn stream_file(
     let mut buffer = vec![0; block];
     let mut offset = 0;
     let mut last_percent = 0;
+    let mut relay_window_blocks = 0;
     while offset < info.size {
         let count = (info.size - offset).min(block as u64) as usize;
         let bytes = &mut buffer[..count];
@@ -523,7 +524,17 @@ async fn stream_file(
             )
             .await?;
         offset += count as u64;
-        if block == RELAY_BLOCK || offset % PART_BYTES == 0 || offset == info.size {
+        let checkpoint = if block == RELAY_BLOCK {
+            relay_window_blocks += 1;
+            let checkpoint = relay_window_blocks >= RELAY_WINDOW_BLOCKS || offset == info.size;
+            if checkpoint {
+                relay_window_blocks = 0;
+            }
+            checkpoint
+        } else {
+            offset % PART_BYTES == 0 || offset == info.size
+        };
+        if checkpoint {
             if wait_for_ack(route, replies, Some(offset)).await? {
                 return Ok(());
             }
