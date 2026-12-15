@@ -44,6 +44,15 @@ from conftest import BASE, WS_URL, now_ms, open_ws, register, unique_user
 SALT = b"chat-app-shared-encryption-salt-v1"
 
 
+def websocket_is_open(websocket: Any) -> bool:
+    """Support both the legacy and current websockets connection APIs."""
+    state = getattr(websocket, "state", None)
+    if state is not None:
+        return getattr(state, "name", None) == "OPEN"
+    closed = getattr(websocket, "closed", None)
+    return closed is False
+
+
 # --------------------------------------------------------------------------- #
 # Client Crypto Implementation (matches client/src-tauri/src/crypto.rs)      #
 # --------------------------------------------------------------------------- #
@@ -557,8 +566,8 @@ async def test_client_multi_instance_concurrent_chat(tmp_path):
         assert reply["payload"] == "Hello back from instance 2!"
 
         # Verify both sessions remain connected and healthy
-        assert not c1.ws.closed
-        assert not c2.ws.closed
+        assert websocket_is_open(c1.ws)
+        assert websocket_is_open(c2.ws)
     finally:
         await c1.disconnect()
         await c2.disconnect()
