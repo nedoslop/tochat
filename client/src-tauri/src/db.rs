@@ -1,9 +1,46 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use serde::Serialize;
 use tokio::sync::Mutex;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryRoute {
+    Lan,
+    Internet,
+    Turn,
+    Server,
+    ServerStream,
+}
+
+impl DeliveryRoute {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Lan => "lan",
+            Self::Internet => "internet",
+            Self::Turn => "turn",
+            Self::Server => "server",
+            Self::ServerStream => "server_stream",
+        }
+    }
+
+    fn from_str(route: &str) -> Option<Self> {
+        match route {
+            "lan" => Some(Self::Lan),
+            "internet" => Some(Self::Internet),
+            "turn" => Some(Self::Turn),
+            "server" => Some(Self::Server),
+            "server_stream" => Some(Self::ServerStream),
+            _ => None,
+        }
+    }
+
+    pub fn has_peer_receipt(self) -> bool {
+        self != Self::Server
+    }
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct LocalMsg {
@@ -17,6 +54,43 @@ pub struct LocalMsg {
     /// For outgoing: has the peer acknowledged reading it?
     /// For incoming: have we read it (used for unread badges)?
     pub read: bool,
+    pub direct_pending: bool,
+    pub delivery_route: Option<DeliveryRoute>,
+}
+
+impl LocalMsg {
+    pub fn new_text(id: String, ts: i64, direction: &str, payload: String) -> Self {
+        Self {
+            id,
+            direction: direction.into(),
+            ts,
+            edit_ts: ts,
+            kind: "text".into(),
+            payload,
+            plaintext: true,
+            read: false,
+            direct_pending: false,
+            delivery_route: None,
+        }
+    }
+
+    fn from_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            direction: row.get(1)?,
+            ts: row.get(2)?,
+            edit_ts: row.get(3)?,
+            kind: row.get(4)?,
+            payload: row.get(5)?,
+            plaintext: row.get(6)?,
+            read: row.get(7)?,
+            direct_pending: row.get(8)?,
+            delivery_route: row
+                .get::<_, Option<String>>(9)?
+                .as_deref()
+                .and_then(DeliveryRoute::from_str),
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -41,15 +115,24 @@ pub struct MsgRow {
 }
 
 const UPSERT_SQL: &str = "INSERT INTO messages
-    (peer_id, id, direction, ts, edit_ts, kind, payload, plaintext, read)
-    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+    (peer_id, id, direction, ts, edit_ts, kind, payload, plaintext, read, delivery_route)
+    VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?11)
     ON CONFLICT(peer_id, id) DO UPDATE SET
         ts        = excluded.ts,
         edit_ts   = excluded.edit_ts,
         kind      = excluded.kind,
         payload   = excluded.payload,
         plaintext = excluded.plaintext,
-        read      = MAX(messages.read, excluded.read)";
+        read      = MAX(messages.read, excluded.read),
+        delivery_route = COALESCE(messages.delivery_route, excluded.delivery_route)
+    WHERE ?10 = 0 OR (
+        messages.direction = excluded.direction AND (
+            excluded.edit_ts > messages.edit_ts OR (
+                excluded.edit_ts = messages.edit_ts
+                AND (?10 = 2 OR excluded.plaintext > messages.plaintext)
+            )
+        )
+    )";
 
 #[derive(Clone)]
 pub struct Database {
@@ -58,7 +141,7 @@ pub struct Database {
 
 impl Database {
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         // Multiple instances of the client can share the same on-disk DB.
         conn.busy_timeout(std::time::Duration::from_millis(5000))?;
         conn.execute_batch(
@@ -76,6 +159,8 @@ impl Database {
                 payload   TEXT NOT NULL,
                 plaintext INTEGER NOT NULL DEFAULT 0,
                 read      INTEGER NOT NULL DEFAULT 0,
+                direct_pending INTEGER NOT NULL DEFAULT 0,
+                delivery_route TEXT,
                 PRIMARY KEY (peer_id, id)
             );
             CREATE INDEX IF NOT EXISTS idx_messages_peer_ts ON messages(peer_id, ts);
@@ -105,6 +190,27 @@ impl Database {
             );
             "#,
         )?;
+        // Serialize column upgrades across concurrent instances.
+        let migration = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let has_direct_pending: bool = migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'direct_pending')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_direct_pending {
+            migration.execute_batch(
+                "ALTER TABLE messages ADD COLUMN direct_pending INTEGER NOT NULL DEFAULT 0",
+            )?;
+        }
+        let has_delivery_route: bool = migration.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name = 'delivery_route')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_delivery_route {
+            migration.execute_batch("ALTER TABLE messages ADD COLUMN delivery_route TEXT")?;
+        }
+        migration.commit()?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -206,8 +312,154 @@ impl Database {
                 kind,
                 payload,
                 plaintext as i64,
-                read as i64
+                read as i64,
+                false,
+                None::<&str>,
             ],
+        );
+    }
+
+    /// Returns true only for the first successful insert. Retries must not
+    /// undo edits, deletions, or read state on a message already in history.
+    pub async fn store_direct_message(
+        &self,
+        peer: i64,
+        message: &LocalMsg,
+    ) -> Result<bool, String> {
+        let conn = self.conn.lock().await;
+        let inserted = conn
+            .execute(
+                "INSERT INTO messages
+                 (peer_id, id, direction, ts, edit_ts, kind, payload, plaintext, read, direct_pending, delivery_route)
+                 VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, 1, ?9, ?7, ?8)
+                 ON CONFLICT(peer_id, id) DO NOTHING",
+                params![
+                    peer,
+                    message.id,
+                    message.direction,
+                    message.ts,
+                    message.kind,
+                    message.payload,
+                    message.direct_pending,
+                    message.delivery_route.map(DeliveryRoute::as_str),
+                    message.read,
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+        if inserted != 0 {
+            return Ok(true);
+        }
+        let same_message = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM messages
+                 WHERE peer_id = ?1 AND id = ?2 AND direction = ?3 AND ts = ?4 AND kind = ?5)",
+                params![
+                    peer,
+                    message.id,
+                    message.direction,
+                    message.ts,
+                    message.kind
+                ],
+                |row| row.get::<_, bool>(0),
+            )
+            .map_err(|error| error.to_string())?;
+        if same_message {
+            Ok(false)
+        } else {
+            Err("Message ID conflicts with existing history".into())
+        }
+    }
+
+    pub async fn store_relay_message(
+        &self,
+        peer: i64,
+        message: &LocalMsg,
+    ) -> rusqlite::Result<Option<LocalMsg>> {
+        let conn = self.conn.lock().await;
+        let sql = format!(
+            "{UPSERT_SQL} RETURNING id, direction, ts, edit_ts, kind, payload,
+             plaintext, read, direct_pending, delivery_route"
+        );
+        let mut statement = conn.prepare_cached(&sql)?;
+        statement
+            .query_row(
+                params![
+                    peer,
+                    message.id,
+                    message.direction,
+                    message.ts,
+                    message.edit_ts,
+                    message.kind,
+                    message.payload,
+                    message.plaintext,
+                    message.read,
+                    true,
+                    message.delivery_route.map(DeliveryRoute::as_str),
+                ],
+                LocalMsg::from_row,
+            )
+            .optional()
+    }
+
+    pub async fn mark_server_queued(
+        &self,
+        peer: i64,
+        id: &str,
+        clear_pending: bool,
+    ) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "UPDATE messages SET delivery_route = 'server',
+                    direct_pending = CASE WHEN ?3 THEN 0 ELSE direct_pending END
+             WHERE peer_id = ?1 AND id = ?2 AND direction = 'out'
+               AND (delivery_route IS NULL OR delivery_route = 'server')",
+            params![peer, id, clear_pending],
+        )?;
+        Ok(())
+    }
+
+    pub async fn mark_server_delivery_failed(&self, peer: i64, id: &str) {
+        let conn = self.conn.lock().await;
+        let _ = conn.execute(
+            "UPDATE messages SET delivery_route = NULL, direct_pending = 1
+             WHERE peer_id = ?1 AND id = ?2 AND direction = 'out'",
+            params![peer, id],
+        );
+    }
+
+    pub async fn confirm_direct_delivery(
+        &self,
+        peer: i64,
+        id: &str,
+        route: DeliveryRoute,
+    ) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "UPDATE messages SET direct_pending = 0, delivery_route = ?3
+             WHERE peer_id = ?1 AND id = ?2 AND direction = 'out' AND direct_pending = 1",
+            params![peer, id, route.as_str()],
+        )
+        .map(|changed| changed != 0)
+    }
+
+    pub async fn clear_direct_pending(&self, peer: i64, id: &str) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "UPDATE messages SET direct_pending = 0
+             WHERE peer_id = ?1 AND id = ?2 AND direction = 'out' AND direct_pending = 1",
+            params![peer, id],
+        )
+        .map(|changed| changed != 0)
+    }
+
+    pub async fn discard_unsent_message(&self, peer: i64, message: &LocalMsg) {
+        let conn = self.conn.lock().await;
+        let _ = conn.execute(
+            "DELETE FROM messages
+             WHERE peer_id = ?1 AND id = ?2 AND direction = 'out' AND ts = ?3
+             AND edit_ts = ?3 AND kind = ?4 AND payload = ?5 AND read = 0
+             AND direct_pending = 1 AND delivery_route IS NULL",
+            params![peer, message.id, message.ts, message.kind, message.payload],
         );
     }
 
@@ -237,7 +489,9 @@ impl Database {
                     r.kind,
                     r.payload,
                     r.plaintext as i64,
-                    r.read as i64
+                    r.read as i64,
+                    2, // History may refresh equal versions but must keep newer local edits.
+                    None::<&str>,
                 ]);
             }
         }
@@ -249,21 +503,10 @@ impl Database {
     pub async fn get_message(&self, peer_id: i64, id: &str) -> Option<LocalMsg> {
         let conn = self.conn.lock().await;
         conn.query_row(
-            "SELECT id, direction, ts, edit_ts, kind, payload, plaintext, read
+            "SELECT id, direction, ts, edit_ts, kind, payload, plaintext, read, direct_pending, delivery_route
              FROM messages WHERE peer_id = ?1 AND id = ?2",
             params![peer_id, id],
-            |r| {
-                Ok(LocalMsg {
-                    id: r.get(0)?,
-                    direction: r.get(1)?,
-                    ts: r.get(2)?,
-                    edit_ts: r.get(3)?,
-                    kind: r.get(4)?,
-                    payload: r.get(5)?,
-                    plaintext: r.get::<_, i64>(6)? != 0,
-                    read: r.get::<_, i64>(7)? != 0,
-                })
-            },
+            LocalMsg::from_row,
         )
         .ok()
     }
@@ -284,7 +527,7 @@ impl Database {
             None => -1,
         };
         let mut stmt = match conn.prepare_cached(
-            "SELECT id, direction, ts, edit_ts, kind, payload, plaintext, read
+            "SELECT id, direction, ts, edit_ts, kind, payload, plaintext, read, direct_pending, delivery_route
              FROM messages
              WHERE peer_id = ?1 AND (?2 IS NULL OR ts < ?2)
              ORDER BY ts DESC, edit_ts DESC
@@ -293,18 +536,7 @@ impl Database {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let rows = stmt.query_map(params![peer_id, before_ts, limit_i64], |r| {
-            Ok(LocalMsg {
-                id: r.get(0)?,
-                direction: r.get(1)?,
-                ts: r.get(2)?,
-                edit_ts: r.get(3)?,
-                kind: r.get(4)?,
-                payload: r.get(5)?,
-                plaintext: r.get::<_, i64>(6)? != 0,
-                read: r.get::<_, i64>(7)? != 0,
-            })
-        });
+        let rows = stmt.query_map(params![peer_id, before_ts, limit_i64], LocalMsg::from_row);
         let mut msgs: Vec<_> = match rows {
             Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
             Err(_) => Vec::new(),
@@ -331,7 +563,7 @@ impl Database {
             None => -1,
         };
         let mut stmt = match conn.prepare_cached(
-            "SELECT id, direction, ts, edit_ts, kind, payload, plaintext, read
+            "SELECT id, direction, ts, edit_ts, kind, payload, plaintext, read, direct_pending, delivery_route
              FROM messages
              WHERE peer_id = ?1 AND edit_ts > ?2 AND (?3 IS NULL OR ts < ?3)
              ORDER BY ts DESC, edit_ts DESC
@@ -340,18 +572,10 @@ impl Database {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let rows = stmt.query_map(params![peer_id, since, before, limit_i64], |r| {
-            Ok(LocalMsg {
-                id: r.get(0)?,
-                direction: r.get(1)?,
-                ts: r.get(2)?,
-                edit_ts: r.get(3)?,
-                kind: r.get(4)?,
-                payload: r.get(5)?,
-                plaintext: r.get::<_, i64>(6)? != 0,
-                read: r.get::<_, i64>(7)? != 0,
-            })
-        });
+        let rows = stmt.query_map(
+            params![peer_id, since, before, limit_i64],
+            LocalMsg::from_row,
+        );
         let mut msgs: Vec<_> = match rows {
             Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
             Err(_) => Vec::new(),
@@ -480,6 +704,116 @@ impl Database {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn retry_over_relay_keeps_one_row_and_preserves_a_newer_edit() {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        let mut message = LocalMsg::new_text("message-id".into(), 100, "in", "original".into());
+        message.delivery_route = Some(DeliveryRoute::Lan);
+        assert!(db.store_direct_message(7, &message).await.unwrap());
+        message.delivery_route = Some(DeliveryRoute::Server);
+        assert!(db.store_relay_message(7, &message).await.unwrap().is_none());
+        message.payload = "edited".into();
+        message.edit_ts = 110;
+        message.delivery_route = None;
+        let edited = db.store_relay_message(7, &message).await.unwrap().unwrap();
+        assert_eq!(edited.delivery_route, Some(DeliveryRoute::Lan));
+        message.payload = "original".into();
+        message.edit_ts = 100;
+        message.delivery_route = Some(DeliveryRoute::Server);
+        assert!(db.store_relay_message(7, &message).await.unwrap().is_none());
+        db.upsert_many(&[MsgRow {
+            peer_id: 7,
+            id: message.id,
+            direction: message.direction,
+            ts: message.ts,
+            edit_ts: message.edit_ts,
+            kind: message.kind,
+            payload: message.payload,
+            plaintext: message.plaintext,
+            read: message.read,
+        }])
+        .await;
+        let history = db.get_messages(7, None, None).await;
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].payload, "edited");
+        assert_eq!(history[0].delivery_route, Some(DeliveryRoute::Lan));
+    }
+
+    #[tokio::test]
+    async fn discarding_an_unsent_message_preserves_acknowledged_and_relayed_messages() {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        let mut unsent = LocalMsg::new_text("unsent".into(), 100, "out", "text".into());
+        unsent.direct_pending = true;
+        let mut acknowledged = unsent.clone();
+        acknowledged.id = "acknowledged".into();
+        let mut relayed = unsent.clone();
+        relayed.id = "relayed".into();
+        for message in [&unsent, &acknowledged, &relayed] {
+            assert!(db.store_direct_message(7, message).await.unwrap());
+        }
+        assert!(db
+            .confirm_direct_delivery(7, &acknowledged.id, DeliveryRoute::Lan)
+            .await
+            .unwrap());
+        db.mark_server_queued(7, &relayed.id, false).await.unwrap();
+
+        for message in [&unsent, &acknowledged, &relayed] {
+            db.discard_unsent_message(7, message).await;
+        }
+        assert!(db.get_message(7, &unsent.id).await.is_none());
+        assert!(db.get_message(7, &acknowledged.id).await.is_some());
+        assert!(db.get_message(7, &relayed.id).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn route_migration_preserves_pending_delivery_and_latches_the_first_direct_receipt() {
+        let (db, path) = temp_db("delivery_route");
+        let mut message = LocalMsg::new_text("pending-id".into(), 100, "out", "original".into());
+        message.direct_pending = true;
+        assert!(db.store_direct_message(7, &message).await.unwrap());
+        let ordinary = LocalMsg::new_text("legacy-id".into(), 200, "out", "legacy".into());
+        assert!(db.store_direct_message(7, &ordinary).await.unwrap());
+        // Emulate a database from a build that predates route metadata.
+        db.conn
+            .lock()
+            .await
+            .execute_batch("ALTER TABLE messages DROP COLUMN delivery_route")
+            .unwrap();
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        let pending = db.get_message(7, &message.id).await.unwrap();
+        assert!(pending.direct_pending);
+        assert_eq!(pending.delivery_route, None);
+        let legacy = db.get_message(7, &ordinary.id).await.unwrap();
+        assert!(!legacy.direct_pending);
+        assert_eq!(legacy.delivery_route, None);
+
+        db.mark_server_queued(7, &message.id, false).await.unwrap();
+        let queued = db.get_message(7, &message.id).await.unwrap();
+        assert!(queued.direct_pending);
+        assert_eq!(queued.delivery_route, Some(DeliveryRoute::Server));
+        assert!(db
+            .confirm_direct_delivery(7, &message.id, DeliveryRoute::Internet)
+            .await
+            .unwrap());
+        assert!(!db
+            .confirm_direct_delivery(7, &message.id, DeliveryRoute::Lan)
+            .await
+            .unwrap());
+        db.mark_server_queued(7, &message.id, true).await.unwrap();
+        drop(db);
+
+        let db = Database::open(&path).unwrap();
+        let saved = db.get_messages(7, None, None).await;
+        assert_eq!(saved.len(), 2);
+        assert!(!saved[0].direct_pending);
+        assert_eq!(saved[0].delivery_route, Some(DeliveryRoute::Internet));
+        assert_eq!(saved[1].delivery_route, None);
+        drop(db);
+        cleanup(&path);
+    }
+
     fn temp_db(name: &str) -> (Database, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!(
             "tochat_test_{}_{}_{}.db",
@@ -579,16 +913,22 @@ mod tests {
         // while the peer was offline; their older messages must still sync).
         assert_eq!(db.max_incoming_edit_ts(3).await, 200);
 
-        // Nothing changed since the cursor -> empty, instantly.
+        // The cursor is incoming-only, but history requests return changes
+        // in either direction. A second device can recover its own sends.
+        let changed = db.get_messages_since(3, 200, None, Some(50)).await;
+        assert_eq!(
+            changed.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["c"]
+        );
         assert!(db
-            .get_messages_since(3, 200, None, Some(50))
+            .get_messages_since(3, 900, None, Some(50))
             .await
             .is_empty());
 
         // An edit of an old message resurfaces it (edit_ts advances).
         db.upsert_message(3, "a", "in", 100, 950, "text", "a!", true, false)
             .await;
-        let changed = db.get_messages_since(3, 200, None, Some(50)).await;
+        let changed = db.get_messages_since(3, 900, None, Some(50)).await;
         assert_eq!(changed.len(), 1);
         assert_eq!(changed[0].id, "a");
         assert_eq!(changed[0].payload, "a!");

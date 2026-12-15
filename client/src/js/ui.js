@@ -1,4 +1,5 @@
-import { state, NOTES_PEER, displayName, avatarFor } from "./state.js";
+import { invoke } from "./api.js";
+import { state, NOTES_PEER, displayName, avatarFor, deliveryRouteLabel } from "./state.js";
 import {
   avatarColor,
   initial,
@@ -8,6 +9,7 @@ import {
   parseFilePayload,
   extFromDataUrl,
   downloadDataUrl,
+  toast,
   cssEscape,
 } from "./utils.js";
 import { buildAudioPlayer } from "./audio.js";
@@ -107,8 +109,9 @@ export function renderSidebar() {
     for (const p of sorted) {
       const d = document.createElement("div");
       const isNotes = p === NOTES_PEER;
-      const isOnline = isNotes || state.online.has(p);
-      const status = isOnline ? state.peerStatus[p] || "online" : null;
+      const isOnline =
+        isNotes || (state.directPeers.has(p) || (state.serverConnected && state.online.has(p)));
+      const status = isOnline && state.serverConnected ? state.peerStatus[p] : null;
       d.className =
         "peer" +
         (p === state.currentPeer ? " active" : "") +
@@ -204,10 +207,21 @@ export function updateChatHeader() {
     }
 
     if (isNotes) {
-      statusEl.textContent = "synced across your devices";
+      statusEl.textContent = state.serverConnected
+        ? "synced across your devices"
+        : "local notes · server disconnected";
       statusEl.classList.remove("online", "away", "busy");
     } else if (state.blocked.has(state.currentPeer)) {
       statusEl.textContent = "blocked";
+      statusEl.classList.remove("online", "away", "busy");
+    } else if (state.directPeers.has(state.currentPeer)) {
+      const route = state.directPeers.get(state.currentPeer);
+      const label = deliveryRouteLabel(route);
+      statusEl.textContent = state.serverConnected ? label : `${label} · server disconnected`;
+      statusEl.classList.remove("away", "busy");
+      statusEl.classList.add("online");
+    } else if (!state.serverConnected) {
+      statusEl.textContent = "Server disconnected";
       statusEl.classList.remove("online", "away", "busy");
     } else {
       const st = state.peerStatus[state.currentPeer];
@@ -343,9 +357,22 @@ export function updateReadIndicators(peer) {
       `.msg[data-id="${cssEscape(m.id)}"] .msg-time`,
     );
     if (!node) continue;
-    const label = formatTime(m.ts) + (m.read ? "  ✓✓" : "  ✓");
+    const label = messageTimeLabel(m);
     if (node.textContent !== label) node.textContent = label;
   }
+}
+
+function messageTimeLabel(message, deleted = false) {
+  const time = formatTime(message.ts);
+  if (deleted) return time;
+  const route = deliveryRouteLabel(message.delivery_route);
+  const label = route ? `${time} · ${route}` : time;
+  if (message.direction !== "out") return label;
+  if (message.delivery_route === "server") {
+    return label + (message.read ? "  ✓✓" : "  ✓");
+  }
+  if (message.direct_pending) return label + " · Unconfirmed";
+  return label + (message.read ? "  ✓✓" : "  ✓");
 }
 
 function emptyState(icon, title, sub) {
@@ -476,7 +503,11 @@ function messageEl(m, peer, isFresh = false) {
     a.appendChild(dl);
     a.addEventListener("click", (ev) => {
       ev.preventDefault();
-      downloadDataUrl(info.data, name);
+      if (info.streamed) {
+        void invoke("save_streamed_file", { peer, id: m.id }).catch((error) => toast(String(error)));
+      } else {
+        void downloadDataUrl(info.data, name);
+      }
     });
     body.appendChild(a);
   } else {
@@ -485,9 +516,7 @@ function messageEl(m, peer, isFresh = false) {
 
   const time = document.createElement("div");
   time.className = "msg-time";
-  let label = formatTime(m.ts);
-  if (m.direction === "out" && !deleted) label += m.read ? "  ✓✓" : "  ✓";
-  time.textContent = label;
+  time.textContent = messageTimeLabel(m, deleted);
 
   div.appendChild(body);
   div.appendChild(time);
@@ -495,6 +524,13 @@ function messageEl(m, peer, isFresh = false) {
   if (m.direction === "out" && !deleted) {
     const actions = document.createElement("div");
     actions.className = "msg-actions";
+    if (m.direct_pending && !state.blocked.has(state.currentPeer)) {
+      const retryBtn = document.createElement("button");
+      retryBtn.dataset.act = "retry";
+      retryBtn.title = "Retry delivery";
+      retryBtn.textContent = "↻";
+      actions.appendChild(retryBtn);
+    }
     if (m.kind === "text" || !m.kind) {
       const editBtn = document.createElement("button");
       editBtn.dataset.act = "edit";

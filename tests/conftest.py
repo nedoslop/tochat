@@ -16,7 +16,7 @@ import pytest
 import requests
 import websockets
 
-PORT = 18080
+PORT = int(os.environ.get("CHAT_PORT", "18080"))
 BASE = f"http://127.0.0.1:{PORT}"
 WS_URL = f"ws://127.0.0.1:{PORT}/login"
 
@@ -36,14 +36,18 @@ def server():
                 pass
 
     env = os.environ.copy()
-    env["PATH"] = r"C:\Program Files\JetBrains\CLion 2025.3.2\bin\mingw\bin;" + env.get("PATH", "")
-    env["PORT"] = str(PORT)
+    if os.name == "nt":
+        env["PATH"] = r"C:\Program Files\JetBrains\CLion 2025.3.2\bin\mingw\bin;" + env.get("PATH", "")
+    env["CHAT_HOST"] = "127.0.0.1"
+    env["CHAT_PORT"] = str(PORT)
     env["CHAT_DB"] = str(db_file)
 
     # Build server binary
-    subprocess.run(["cargo", "build"], cwd=SERVER_DIR, env=env, check=True)
+    subprocess.run(["cargo", "build", "--locked"], cwd=SERVER_DIR, env=env, check=True)
 
-    server_exe = SERVER_DIR / "target" / "debug" / "chat-server.exe"
+    target_dir = SERVER_DIR / env.get("CARGO_TARGET_DIR", "target")
+    binary = "chat-server.exe" if os.name == "nt" else "chat-server"
+    server_exe = target_dir / "debug" / binary
 
     log_file = open(Path(__file__).resolve().parent / "server_test.log", "w", encoding="utf-8")
     proc = subprocess.Popen(

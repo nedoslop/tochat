@@ -1,12 +1,14 @@
 import { invoke } from "./api.js";
 import { state, NOTES_PEER, persistMyStatus } from "./state.js";
 import { toast } from "./utils.js";
+import { showPrompt } from "./dialog.js";
 import {
   register,
   login,
   send,
+  retryTextMessage,
   logout,
-  reloadUI,
+  requestReconnect,
   deleteAccount,
   openPeer,
   openNotes,
@@ -43,6 +45,10 @@ import {
   closeEncPanel,
   applyEncryption,
   generatePsk,
+  showPskQr,
+  scanPskQr,
+  scanPskQrFile,
+  copyPskQrImage,
 } from "./encryption.js";
 import { initTheme, cycleTheme } from "./theme.js";
 import { setupEvents, applyMyProfile } from "./events.js";
@@ -142,9 +148,10 @@ async function saveProfile() {
 
 // ---------- boot ----------
 
-async function installContextMenuGuard() {
+async function configureBuildUi() {
   try {
     const isRelease = await invoke("is_release");
+    state.developmentBuild = !isRelease;
     if (isRelease)
       document.addEventListener("contextmenu", (e) => e.preventDefault());
   } catch (_) {}
@@ -184,7 +191,6 @@ function closeAllMenus() {
 
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 const MAX_AUDIO_BYTES = 16 * 1024 * 1024;
-const MAX_FILE_BYTES = 16 * 1024 * 1024;
 
 function readAsDataUrl(file) {
   return new Promise((resolve, reject) => {
@@ -196,25 +202,18 @@ function readAsDataUrl(file) {
 }
 
 function kindForFile(file) {
-  if (file.type.startsWith("image/")) return "image";
-  if (file.type.startsWith("audio/")) return "audio";
+  if (file.type.startsWith("image/") && file.size <= MAX_IMAGE_BYTES) return "image";
+  if (file.type.startsWith("audio/") && file.size <= MAX_AUDIO_BYTES) return "audio";
   return "file";
 }
 
 function limitForKind(kind) {
-  if (kind === "image") return MAX_IMAGE_BYTES;
-  if (kind === "audio") return MAX_AUDIO_BYTES;
-  return MAX_FILE_BYTES;
+  return kind === "image" ? MAX_IMAGE_BYTES : MAX_AUDIO_BYTES;
 }
 
 async function dispatchFiles(files) {
   for (const file of files) {
     const kind = kindForFile(file);
-    const limit = limitForKind(kind);
-    if (file.size > limit) {
-      toast(`File too large (max ${Math.round(limit / (1024 * 1024))} MiB).`);
-      continue;
-    }
     try {
       if (kind === "image") {
         const dataUrl = await readAsDataUrl(file);
@@ -326,11 +325,20 @@ function installScrollPagination() {
 }
 
 async function init() {
+  try {
+    const savedServer = localStorage.getItem("tochat.lastServerUrl");
+    if (savedServer) {
+      const url = new URL(savedServer);
+      if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password) {
+        document.getElementById("base-url").value = savedServer;
+      }
+    }
+  } catch (_) {}
   await initTheme();
   document.getElementById("theme-btn").onclick = cycleTheme;
   document.getElementById("theme-btn-login").onclick = cycleTheme;
 
-  await installContextMenuGuard();
+  await configureBuildUi();
   installShortcutGuard();
 
   document.getElementById("register-btn").onclick = register;
@@ -364,12 +372,6 @@ async function init() {
       const files = input.files;
       if (!files || files.length === 0) return;
       const file = files[0];
-      if (file.size > MAX_FILE_BYTES) {
-        toast(
-          `File too large (max ${Math.round(MAX_FILE_BYTES / (1024 * 1024))} MiB).`,
-        );
-        return;
-      }
       try {
         await sendFile(file);
       } catch (e) {
@@ -429,7 +431,7 @@ async function init() {
   };
   document.getElementById("reload-btn").onclick = () => {
     closeAllMenus();
-    reloadUI();
+    requestReconnect();
   };
   document.getElementById("logout-btn").onclick = () => {
     closeAllMenus();
@@ -577,6 +579,7 @@ async function init() {
     const id = msgEl.dataset.id;
     if (btn.dataset.act === "edit") editMessage(id);
     else if (btn.dataset.act === "del") deleteMessage(id);
+    else if (btn.dataset.act === "retry") retryTextMessage(id);
   });
 
   document.getElementById("pending-list").addEventListener("click", (e) => {
@@ -602,10 +605,21 @@ async function init() {
       ev.target.value === "none";
     document.getElementById("enc-gen").hidden =
       ev.target.value !== "pre_shared_key";
+    document.getElementById("enc-qr-tools").hidden =
+      ev.target.value !== "pre_shared_key";
   };
   document.getElementById("enc-cancel").onclick = closeEncPanel;
   document.getElementById("enc-apply").onclick = applyEncryption;
   document.getElementById("enc-gen").onclick = generatePsk;
+  document.getElementById("enc-qr-show").onclick = showPskQr;
+  document.getElementById("enc-qr-copy").onclick = copyPskQrImage;
+  document.getElementById("enc-qr-scan").onclick = scanPskQr;
+  document.getElementById("enc-qr-image-pick").onclick = () =>
+    document.getElementById("enc-qr-file").click();
+  document.getElementById("enc-qr-file").onchange = (event) => {
+    if (event.target.files?.[0]) void scanPskQrFile(event.target.files[0]);
+    event.target.value = "";
+  };
 
   document.addEventListener("click", (ev) => {
     const widget = document.getElementById("enc-widget");

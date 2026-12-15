@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use tokio::sync::Mutex;
 
 #[derive(Clone)]
@@ -24,6 +24,23 @@ pub struct SendContext {
     pub blocked: bool,
     pub relationship: Option<(i64, bool)>,
 }
+
+/// A pending end-to-end encrypted text message. The relay database stores
+/// only the opaque wire payload; chat keys and plaintext never enter it.
+#[derive(Debug, Clone)]
+pub struct QueuedMessage {
+    pub queue_id: i64,
+    pub from: i64,
+    pub id: String,
+    pub ts: i64,
+    pub payload: String,
+}
+
+const OFFLINE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+const MAX_OFFLINE_MESSAGES_PER_USER: i64 = 1000;
+const MAX_OFFLINE_BYTES_PER_USER: i64 = 16 * 1024 * 1024;
+const MAX_OFFLINE_BYTES_GLOBAL: i64 = 256 * 1024 * 1024;
+const MAX_OFFLINE_PAYLOAD_BYTES: usize = 64 * 1024;
 
 impl Database {
     pub fn open(path: &str) -> rusqlite::Result<Self> {
@@ -62,11 +79,154 @@ impl Database {
                 FOREIGN KEY (blocker) REFERENCES users(id) ON DELETE CASCADE,
                 FOREIGN KEY (blocked) REFERENCES users(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS offline_messages (
+                queue_id  INTEGER PRIMARY KEY AUTOINCREMENT,
+                from_id   INTEGER NOT NULL,
+                to_id     INTEGER NOT NULL,
+                message_id TEXT NOT NULL,
+                ts        INTEGER NOT NULL,
+                payload   TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                UNIQUE (from_id, to_id, message_id),
+                FOREIGN KEY (from_id) REFERENCES users(id) ON DELETE CASCADE,
+                FOREIGN KEY (to_id) REFERENCES users(id) ON DELETE CASCADE
+            );
+            CREATE INDEX IF NOT EXISTS idx_offline_messages_recipient
+                ON offline_messages(to_id, queue_id);
             "#,
         )?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// Insert one opaque encrypted text message for offline delivery. Limits
+    /// and expiration are enforced under the same SQLite write transaction.
+    pub async fn enqueue_offline_message(
+        &self,
+        from: i64,
+        to: i64,
+        message_id: &str,
+        ts: i64,
+        payload: &str,
+        now: i64,
+    ) -> rusqlite::Result<Option<i64>> {
+        if payload.is_empty() || payload.len() > MAX_OFFLINE_PAYLOAD_BYTES {
+            return Ok(None);
+        }
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM offline_messages WHERE created_at < ?1",
+            [now.saturating_sub(OFFLINE_TTL_MS)],
+        )?;
+        if let Some(id) = tx
+            .query_row(
+                "SELECT queue_id FROM offline_messages
+                 WHERE from_id = ?1 AND to_id = ?2 AND message_id = ?3",
+                params![from, to, message_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        {
+            tx.commit()?;
+            return Ok(Some(id));
+        }
+        let (recipient_count, recipient_bytes): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(length(CAST(payload AS BLOB))), 0)
+             FROM offline_messages WHERE to_id = ?1",
+            [to],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let (sender_count, sender_bytes): (i64, i64) = tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(length(CAST(payload AS BLOB))), 0)
+             FROM offline_messages WHERE from_id = ?1",
+            [from],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let global_bytes: i64 = tx.query_row(
+            "SELECT COALESCE(SUM(length(CAST(payload AS BLOB))), 0) FROM offline_messages",
+            [],
+            |row| row.get(0),
+        )?;
+        if recipient_count >= MAX_OFFLINE_MESSAGES_PER_USER
+            || recipient_bytes.saturating_add(payload.len() as i64) > MAX_OFFLINE_BYTES_PER_USER
+            || sender_count >= MAX_OFFLINE_MESSAGES_PER_USER
+            || sender_bytes.saturating_add(payload.len() as i64) > MAX_OFFLINE_BYTES_PER_USER
+            || global_bytes.saturating_add(payload.len() as i64) > MAX_OFFLINE_BYTES_GLOBAL
+        {
+            tx.commit()?;
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO offline_messages
+                (from_id, to_id, message_id, ts, payload, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![from, to, message_id, ts, payload, now],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
+    /// Return a bounded page in insertion order. Expired messages are removed
+    /// before delivery so an offline account cannot grow the database forever.
+    pub async fn pending_offline_messages(
+        &self,
+        to: i64,
+        now: i64,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<QueuedMessage>> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "DELETE FROM offline_messages WHERE created_at < ?1",
+            [now.saturating_sub(OFFLINE_TTL_MS)],
+        )?;
+        let mut statement = conn.prepare_cached(
+            "SELECT queue_id, from_id, message_id, ts, payload
+             FROM offline_messages WHERE to_id = ?1 ORDER BY queue_id LIMIT ?2",
+        )?;
+        let rows = statement.query_map(params![to, limit as i64], |row| {
+            Ok(QueuedMessage {
+                queue_id: row.get(0)?,
+                from: row.get(1)?,
+                id: row.get(2)?,
+                ts: row.get(3)?,
+                payload: row.get(4)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub async fn acknowledge_offline_message(
+        &self,
+        recipient: i64,
+        queue_id: i64,
+    ) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "DELETE FROM offline_messages WHERE queue_id = ?1 AND to_id = ?2",
+            params![queue_id, recipient],
+        )
+        .map(|changed| changed != 0)
+    }
+
+    pub async fn discard_offline_message(&self, recipient: i64, queue_id: i64) {
+        let conn = self.conn.lock().await;
+        let _ = conn.execute(
+            "DELETE FROM offline_messages WHERE queue_id = ?1 AND to_id = ?2",
+            params![queue_id, recipient],
+        );
+    }
+
+    pub async fn discard_offline_messages_between(&self, first: i64, second: i64) {
+        let conn = self.conn.lock().await;
+        let _ = conn.execute(
+            "DELETE FROM offline_messages
+             WHERE (from_id = ?1 AND to_id = ?2) OR (from_id = ?2 AND to_id = ?1)",
+            params![first, second],
+        );
     }
 
     // ---- users ----
@@ -224,14 +384,15 @@ impl Database {
 
     // ---- relationships ----
 
-    pub async fn ensure_relationship_initiated(&self, initiator: i64, other: i64) {
+    pub async fn ensure_relationship_initiated(&self, initiator: i64, other: i64) -> bool {
         let (a, b) = order(initiator, other);
         let conn = self.conn.lock().await;
-        let _ = conn.execute(
+        conn.execute(
             "INSERT OR IGNORE INTO relationships (user_a, user_b, initiator, established) \
              VALUES (?1, ?2, ?3, 0)",
             params![a, b, initiator],
-        );
+        )
+        .is_ok_and(|inserted| inserted > 0)
     }
 
     pub async fn get_relationship(&self, u1: i64, u2: i64) -> Option<(i64, bool)> {
@@ -297,17 +458,18 @@ impl Database {
         }
     }
 
-    pub async fn list_pending_chats(&self, user_id: i64) -> Vec<i64> {
+    pub async fn list_pending_chats(&self, user_id: i64) -> Vec<(i64, String)> {
         let conn = self.conn.lock().await;
         let mut stmt = match conn.prepare_cached(
-            "SELECT initiator FROM relationships \
-             WHERE established = 0 AND initiator != ?1 \
-             AND (user_a = ?1 OR user_b = ?1)",
+            "SELECT r.initiator, u.username FROM relationships r \
+             JOIN users u ON u.id = r.initiator \
+             WHERE r.established = 0 AND r.initiator != ?1 \
+             AND (r.user_a = ?1 OR r.user_b = ?1)",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let rows = stmt.query_map([user_id], |r| r.get::<_, i64>(0));
+        let rows = stmt.query_map([user_id], |r| Ok((r.get(0)?, r.get(1)?)));
         match rows {
             Ok(rows) => rows.filter_map(|r| r.ok()).collect(),
             Err(_) => Vec::new(),
@@ -390,5 +552,68 @@ impl Database {
             blocked,
             relationship,
         }
+    }
+}
+
+#[cfg(test)]
+mod offline_queue_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn offline_queue_is_idempotent_acknowledged_and_recipient_scoped() {
+        let db = Database::open(":memory:").unwrap();
+        let sender = db.create_user("sender", "hash").await.unwrap();
+        let recipient = db.create_user("recipient", "hash").await.unwrap();
+        let other = db.create_user("other", "hash").await.unwrap();
+
+        let queued = db
+            .enqueue_offline_message(sender, recipient, "message-1", 10, "opaque-ciphertext", 100)
+            .await
+            .unwrap()
+            .unwrap();
+        let duplicate = db
+            .enqueue_offline_message(sender, recipient, "message-1", 10, "opaque-ciphertext", 101)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(queued, duplicate);
+        assert!(db
+            .pending_offline_messages(recipient, 102, 100)
+            .await
+            .unwrap()
+            .iter()
+            .any(|item| item.queue_id == queued));
+        assert!(!db.acknowledge_offline_message(other, queued).await.unwrap());
+        assert!(db
+            .acknowledge_offline_message(recipient, queued)
+            .await
+            .unwrap());
+        assert!(db
+            .pending_offline_messages(recipient, 103, 100)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_messages_are_removed_and_oversized_payloads_are_rejected() {
+        let db = Database::open(":memory:").unwrap();
+        let sender = db.create_user("sender", "hash").await.unwrap();
+        let recipient = db.create_user("recipient", "hash").await.unwrap();
+        let old = 1;
+        db.enqueue_offline_message(sender, recipient, "old", 10, "opaque", old)
+            .await
+            .unwrap();
+        assert!(db
+            .pending_offline_messages(recipient, OFFLINE_TTL_MS + 2, 100)
+            .await
+            .unwrap()
+            .is_empty());
+        let oversized = "x".repeat(MAX_OFFLINE_PAYLOAD_BYTES + 1);
+        assert!(db
+            .enqueue_offline_message(sender, recipient, "big", 10, &oversized, 100)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

@@ -5,7 +5,7 @@ Tests cover:
 1. HTTP registration and input validation.
 2. WebSocket authentication (handshake, invalid credentials, missing headers).
 3. Initial presence and profile synchronization.
-4. First message initiation (pending chat, manual pull, no unprompted notifications).
+4. First message initiation (live pending list updates and manual history pull).
 5. The CRITICAL EDGE CASE:
    - User 1 messages User 2 (offline)
    - User 1 goes offline
@@ -22,6 +22,8 @@ Tests cover:
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import inspect
 import json
 import os
@@ -35,9 +37,7 @@ import requests
 import websockets
 import websockets.exceptions
 
-PORT = 18080
-BASE = f"http://127.0.0.1:{PORT}"
-WS_URL = f"ws://127.0.0.1:{PORT}/login"
+from conftest import BASE, WS_URL
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 SERVER_DIR = PROJECT_ROOT / "server"
@@ -60,8 +60,13 @@ def register(username: str, password: str = "password123") -> requests.Response:
     )
 
 
-def open_ws(username: str, password: str = "password123"):
+def open_ws(username: str, password: str = "password123", *, p2p_version: str | None = None,
+            file_stream: bool = False):
     headers = {"Authorization": f"{username}:{password}"}
+    if file_stream:
+        headers["X-Tochat-File-Stream"] = "1"
+    if p2p_version is not None:
+        headers["X-Tochat-P2P-Version"] = p2p_version
     # Support both websockets 13.x (extra_headers) and 14+ (additional_headers)
     sig = inspect.signature(websockets.connect)
     if "extra_headers" in sig.parameters:
@@ -149,6 +154,109 @@ async def test_ws_auth():
         auth = await drain_handshake(ws)
         assert auth["username"] == u
         assert isinstance(auth["user_id"], int)
+        assert "p2p_version" not in auth
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("offered_version", ["1", "2", "invalid"])
+async def test_ws_p2p_version(offered_version):
+    username = unique_user()
+    assert register(username).status_code == 200
+
+    async with open_ws(username, p2p_version=offered_version) as ws:
+        auth = await drain_handshake(ws)
+        if offered_version == "1":
+            assert auth["p2p_version"] == 1
+        else:
+            assert "p2p_version" not in auth
+
+
+@pytest.mark.asyncio
+async def test_p2p_signals_follow_chat_permissions_and_target_the_offering_session():
+    alice, bob = unique_user(), unique_user()
+    assert register(alice).status_code == 200
+    assert register(bob).status_code == 200
+
+    async with (
+        open_ws(alice, p2p_version="1") as alice_ws,
+        open_ws(alice, p2p_version="1") as alice_second_ws,
+        open_ws(bob, p2p_version="1") as bob_ws,
+        open_ws(bob) as bob_legacy_ws,
+    ):
+        alice_id = (await drain_handshake(alice_ws))["user_id"]
+        bob_id = (await drain_handshake(bob_ws))["user_id"]
+        await drain_handshake(alice_second_ws)
+        await drain_handshake(bob_legacy_ws)
+
+        message = {"type": "send", "id": "m1", "ts": 1, "kind": "text", "payload": "hi"}
+        offer = {
+            "type": "p2p_signal",
+            "to": bob_id,
+            "from": bob_id,
+            "signal": {"attempt_id": uuid.uuid4().hex, "candidates": ["192.168.1.10:5000"]},
+        }
+        await alice_ws.send(json.dumps({**message, "to": bob_id}))
+        await alice_ws.send(json.dumps(offer))
+        await alice_ws.send(json.dumps({"type": "list_pending"}))
+        await recv_type(alice_ws, "pending_chats")
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(bob_ws, "p2p_signal", timeout=0.25)
+
+        await bob_ws.send(json.dumps({**message, "id": "m2", "to": alice_id}))
+        await recv_type(alice_ws, "message")
+        await alice_ws.send(json.dumps({
+            **offer,
+            "signal": {**offer["signal"], "candidates": ["0.0.0.0:5000"]},
+        }))
+        await alice_ws.send(json.dumps({
+            **offer,
+            "signal": {**offer["signal"], "attempt_id": uuid.uuid4().hex},
+            "padding": "x" * 1024,
+        }))
+        await alice_ws.send(json.dumps(offer))
+        relayed = await recv_type(bob_ws, "p2p_signal")
+        assert relayed["from"] == alice_id
+        assert relayed["signal"] == offer["signal"]
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(bob_legacy_ws, "p2p_signal", timeout=0.25)
+
+        answer = {
+            "type": "p2p_signal",
+            "to": alice_id,
+            "signal": {
+                "attempt_id": offer["signal"]["attempt_id"],
+                "candidates": ["192.168.1.11:5001"],
+                "reply_to": relayed["from_session"],
+            },
+        }
+        await bob_ws.send(json.dumps(answer))
+        relayed_answer = await recv_type(alice_ws, "p2p_signal")
+        assert relayed_answer["from"] == bob_id
+        assert relayed_answer["signal"] == answer["signal"]
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(alice_second_ws, "p2p_signal", timeout=0.25)
+
+        secure_offer = {
+            **offer,
+            "signal": {**offer["signal"], "attempt_id": uuid.uuid4().hex, "secure": True},
+        }
+        await alice_ws.send(json.dumps(secure_offer))
+        assert (await recv_type(bob_ws, "p2p_signal"))["signal"] == secure_offer["signal"]
+
+        await bob_legacy_ws.send(json.dumps(answer))
+        await bob_legacy_ws.send(json.dumps({"type": "list_pending"}))
+        await recv_type(bob_legacy_ws, "pending_chats")
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(alice_ws, "p2p_signal", timeout=0.25)
+
+        await bob_ws.send(json.dumps({"type": "block_user", "user_id": alice_id}))
+        assert {"id": alice_id, "username": alice} in (await recv_type(bob_ws, "blocked"))["users"]
+        await alice_ws.send(json.dumps(offer))
+        await bob_ws.send(json.dumps(answer))
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(bob_ws, "p2p_signal", timeout=0.25)
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(alice_ws, "p2p_signal", timeout=0.25)
 
 
 @pytest.mark.asyncio
@@ -161,27 +269,37 @@ async def test_first_message_is_pending_until_manually_pulled():
         auth1 = await drain_handshake(w1)
         id1 = auth1["user_id"]
 
-        async with open_ws(u2, "pw") as w2:
+        async with open_ws(u2, "pw") as w2, open_ws(u2, "pw") as w2_second:
             auth2 = await drain_handshake(w2)
             id2 = auth2["user_id"]
+            await drain_handshake(w2_second)
 
-            # User 1 sends first message to User 2
-            await w1.send(json.dumps({
+            first = {
                 "type": "send",
                 "to": id2,
                 "id": "msg_001",
                 "ts": 1000,
                 "kind": "text",
                 "payload": "Hello from u1"
-            }))
+            }
+            await w1.send(json.dumps(first))
 
-            # User 2 must NOT receive the message directly!
-            await expect_silence(w2, timeout=0.6)
+            # Both recipient devices are notified before either polls.
+            expected = [{"id": id1, "username": u1}]
+            assert (await recv_type(w2, "pending_chats"))["users"] == expected
+            assert (await recv_type(w2_second, "pending_chats"))["users"] == expected
 
-            # User 2 lists pending chats
+            # A repeat send neither delivers text nor creates another request.
+            await w1.send(json.dumps({**first, "id": "msg_still_pending"}))
+            with pytest.raises(asyncio.TimeoutError):
+                await recv_type(w2, "message", timeout=0.4)
+            with pytest.raises(asyncio.TimeoutError):
+                await recv_type(w2_second, "pending_chats", timeout=0.4)
+
+            # Explicit list requests still return the same snapshot.
             await w2.send(json.dumps({"type": "list_pending"}))
             pending = await recv_type(w2, "pending_chats")
-            assert any(p["id"] == id1 for p in pending["users"])
+            assert pending["users"] == expected
 
             # User 2 manually pulls history from User 1
             await w2.send(json.dumps({
@@ -216,6 +334,7 @@ async def test_first_message_is_pending_until_manually_pulled():
             assert resp["from"] == id1
             assert len(resp["messages"]) == 1
             assert resp["messages"][0]["payload"] == "Hello from u1"
+            assert (await recv_type(w2_second, "pending_chats"))["users"] == []
 
             # Direct connection is now established
             await w1.send(json.dumps({
@@ -532,6 +651,59 @@ async def establish(w1, w2, id1, id2):
 
 
 @pytest.mark.asyncio
+async def test_stream_relay_delivers_over_sixteen_mib_in_bounded_blocks():
+    alice, bob = unique_user(), unique_user()
+    assert register(alice).status_code == 200
+    assert register(bob).status_code == 200
+    async with (
+        open_ws(alice, file_stream=True) as a,
+        open_ws(bob) as legacy,
+        open_ws(bob, file_stream=True) as b,
+    ):
+        alice_auth = await drain_handshake(a)
+        bob_auth = await drain_handshake(b)
+        legacy_auth = await drain_handshake(legacy)
+        assert alice_auth["file_stream"] is True
+        assert bob_auth["file_stream"] is True
+        assert legacy_auth["file_stream"] is False
+        alice_id, bob_id = alice_auth["user_id"], bob_auth["user_id"]
+
+        async def send(ws, to, packet, session=None):
+            await ws.send(json.dumps(dict(type="file_stream", to=to, reply_to=session, packet=packet)))
+
+        await send(a, bob_id, "before establishment")
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(b, "file_stream", timeout=0.25)
+
+        await establish(a, b, alice_id, bob_id)
+        await send(a, bob_id, "start")
+        offer = await recv_type(b, "file_stream")
+        assert offer["from"] == alice_id and offer["packet"] == "start"
+        await send(b, alice_id, "ready", offer["from_session"])
+        response = await recv_type(a, "file_stream")
+        assert response["from"] == bob_id and response["packet"] == "ready"
+
+        block = bytes(range(256)) * 256
+        sent = hashlib.sha256()
+        received = hashlib.sha256()
+        total = 16 * 1024 * 1024 + 29
+        count = 0
+        for offset in range(0, total, len(block)):
+            data = block[:min(len(block), total - offset)]
+            await send(a, bob_id, base64.b64encode(data).decode(), response["from_session"])
+            wire = await recv_type(b, "file_stream")
+            assert wire["from_session"] == offer["from_session"]
+            decoded = base64.b64decode(wire["packet"], validate=True)
+            sent.update(data)
+            received.update(decoded)
+            count += len(decoded)
+        assert count == total and sent.hexdigest() == received.hexdigest()
+
+        with pytest.raises(asyncio.TimeoutError):
+            await recv_type(legacy, "file_stream", timeout=0.25)
+
+
+@pytest.mark.asyncio
 async def test_unsolicited_history_response_is_dropped():
     """A history_response must answer a pull; nobody can push messages or
     force-establish a chat without the other side asking for it."""
@@ -552,7 +724,7 @@ async def test_unsolicited_history_response_is_dropped():
 
         # Pending chat: initiator answers without having been asked
         await w1.send(json.dumps({"type": "send", "to": id2, "id": "m", "ts": 1, "kind": "text", "payload": "hi"}))
-        await asyncio.sleep(0.05)
+        assert (await recv_type(w2, "pending_chats"))["users"] == [{"id": id1, "username": u1}]
         await w1.send(json.dumps({**spam, "to": id2}))
         await expect_silence(w2, timeout=0.5)
         # ...and it must not have established the chat: u2 still has it pending
@@ -618,6 +790,7 @@ async def test_leave_chat_notifies_both_sides_and_stops_delivery():
 
         # Chat is gone: a new message starts a fresh pending chat, no direct delivery
         await w1.send(json.dumps({"type": "send", "to": id2, "id": "after", "ts": 5, "kind": "text", "payload": "x"}))
+        assert (await recv_type(w2, "pending_chats"))["users"] == [{"id": id1, "username": u1}]
         await expect_silence(w2, timeout=0.5)
 
 

@@ -7,10 +7,47 @@ export function escapeHtml(text) {
 }
 
 let toastTimer = null;
+
+const ERROR_MESSAGES = {
+  unauthorized: "Sign-in failed. Check the server address and account details.",
+  conflict: "That username is already taken.",
+  "invalid credentials": "Username or password is incorrect.",
+  "invalid password": "Password is incorrect.",
+  "unknown user": "That account could not be found.",
+  "server disconnected": "The server connection was lost. Reconnecting…",
+  "request failed": "The request could not be completed. Check your connection and try again.",
+};
+
+export function formatError(error) {
+  let message = error instanceof Error ? error.message : String(error ?? "");
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const trimmed = message.trim();
+    if (!trimmed.startsWith("{") && !trimmed.startsWith("\"{")) break;
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") message = parsed;
+      else if (parsed && typeof parsed === "object") {
+        const detail = parsed.message ?? parsed.msg ?? parsed.error_description ?? parsed.error;
+        if (typeof detail === "string") {
+          const mapped = ERROR_MESSAGES[detail.toLowerCase()];
+          message = mapped ?? detail;
+        } else message = "The request could not be completed. Check your connection and try again.";
+      }
+    } catch (_) {
+      break;
+    }
+  }
+  message = message.replace(/^Error:\s*/i, "").trim();
+  if (!message || message.startsWith("{") || message.startsWith("[")) {
+    return "The request could not be completed. Check your connection and try again.";
+  }
+  return message;
+}
+
 export function toast(text, ms = 3500) {
   const t = document.getElementById("toast");
   if (!t) return;
-  t.textContent = text;
+  t.textContent = formatError(text);
   t.hidden = false;
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
@@ -61,7 +98,7 @@ export function formatDate(ts) {
 /** Human-readable byte size. */
 export function formatBytes(n) {
   if (!n || n < 0) return "";
-  const units = ["B", "KB", "MB", "GB"];
+  const units = ["B", "KB", "MB", "GB", "TB", "PB"];
   let i = 0;
   while (n >= 1024 && i < units.length - 1) {
     n /= 1024;
@@ -96,11 +133,12 @@ export function cssEscape(s) {
 export function parseFilePayload(payload) {
   try {
     const v = JSON.parse(payload);
-    if (v && typeof v === "object" && typeof v.data === "string") {
+    if (v && typeof v === "object" && (typeof v.data === "string" || v.streamed === true)) {
       return {
         name: typeof v.name === "string" && v.name ? v.name : null,
         size: typeof v.size === "number" ? v.size : null,
-        data: v.data,
+        data: typeof v.data === "string" ? v.data : "",
+        streamed: v.streamed === true,
       };
     }
   } catch (_) {}

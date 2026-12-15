@@ -1,7 +1,7 @@
 use crate::db::Database;
-use crate::protocol::{ServerMsg, UserStatus};
+use crate::protocol::{ServerMsg, TurnEndpoint, UserStatus};
 use dashmap::DashMap;
-use std::sync::Arc;
+use std::{net::SocketAddrV4, sync::Arc};
 use tokio::sync::mpsc;
 
 /// One active WebSocket session belonging to a logged-in user.
@@ -10,11 +10,18 @@ pub struct OnlineSession {
     pub tx: mpsc::UnboundedSender<ServerMsg>,
     pub session_id: u64,
     pub status: UserStatus,
+    pub p2p_version: Option<u16>,
+    pub turn_ready: bool,
+    pub offline_queue: bool,
+    pub stream_tx: Option<mpsc::Sender<ServerMsg>>,
 }
 
 #[derive(Clone)]
 pub struct AppState {
     pub db: Database,
+    pub stun_server: Option<SocketAddrV4>,
+    pub turn_endpoint: Option<TurnEndpoint>,
+    pub turn_issuer: Option<Arc<crate::turn::TurnIssuer>>,
     /// Per-user list of active sessions (multi-device).
     pub online: Arc<DashMap<i64, Vec<OnlineSession>>>,
     /// Last known status per user; survives reconnects, cleared on restart.
@@ -39,11 +46,59 @@ impl AppState {
             .unwrap_or(false)
     }
 
+    pub fn has_offline_queue_session(&self, user_id: i64) -> bool {
+        self.online
+            .get(&user_id)
+            .map(|sessions| {
+                sessions
+                    .iter()
+                    .any(|session| session.offline_queue && !session.tx.is_closed())
+            })
+            .unwrap_or(false)
+    }
+
     pub fn status_of(&self, user_id: i64) -> UserStatus {
         self.user_status
             .get(&user_id)
             .map(|v| *v)
             .unwrap_or(UserStatus::Online)
+    }
+
+    pub fn send_p2p_signal(
+        &self,
+        user_id: i64,
+        target_session: Option<u64>,
+        version: u16,
+        requires_turn: bool,
+        msg: ServerMsg,
+    ) {
+        let Some(sessions) = self.online.get(&user_id) else {
+            return;
+        };
+        for session in sessions.iter().filter(|session| {
+            session.p2p_version == Some(version)
+                && (!requires_turn || session.turn_ready)
+                && target_session.is_none_or(|id| id == session.session_id)
+        }) {
+            let _ = session.tx.send(msg.clone());
+        }
+    }
+
+    pub fn relay_file_block(&self, user: i64, target: Option<u64>, msg: ServerMsg) {
+        let Some(sessions) = self.online.get(&user) else {
+            return;
+        };
+        for session in sessions
+            .iter()
+            .filter(|s| target.is_none_or(|id| id == s.session_id))
+        {
+            if let Some(tx) = &session.stream_tx {
+                if !tx.is_closed() {
+                    let _ = tx.try_send(msg);
+                    return;
+                }
+            }
+        }
     }
 
     /// Send `msg` to every session of `user_id`. Returns # of sessions reached.

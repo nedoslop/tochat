@@ -1,5 +1,10 @@
-use crate::protocol::{ClientMsg, HistoryResponseMsg, MessageKind, PeerInfo, ServerMsg};
+use crate::protocol::{
+    ClientMsg, HistoryResponseMsg, MessageKind, P2pSignal, PeerInfo, ServerMsg, FILE_STREAM_HEADER,
+    MAX_STREAM_MESSAGE_BYTES, OFFLINE_QUEUE_HEADER, P2P_VERSION, P2P_VERSION_HEADER,
+    TURN_CAPABILITY_HEADER,
+};
 use crate::state::{AppState, OnlineSession};
+use crate::turn::{self, TurnIssuer};
 use crate::util::{hash_password, now_ms};
 use axum::{
     extract::{
@@ -10,11 +15,14 @@ use axum::{
     response::IntoResponse,
     Json,
 };
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures_util::{sink::SinkExt, stream::StreamExt};
 use serde::Deserialize;
 use serde_json::{json, value::RawValue};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc;
+use tokio::time::{self, Instant};
 
 static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -25,6 +33,8 @@ static SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// parts client-side; this ceiling just needs to fit the largest single
 /// message with headroom.
 const MAX_WS_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_P2P_SIGNAL_BYTES: usize = 1024;
+const MAX_OFFLINE_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// Cheap type peek so `history_response` frames can be routed to the raw
 /// parser without deserializing the (potentially huge) message bodies via
@@ -34,6 +44,11 @@ const MAX_WS_MESSAGE_BYTES: usize = 128 * 1024 * 1024;
 struct TypePeek {
     #[serde(rename = "type")]
     kind: String,
+}
+
+struct TurnNegotiation {
+    ready: bool,
+    issuer: Option<Arc<TurnIssuer>>,
 }
 
 pub async fn ws_handler(
@@ -54,9 +69,46 @@ pub async fn ws_handler(
         return reject("invalid credentials");
     }
     let username = username.to_string();
+    let p2p_version = headers
+        .get(P2P_VERSION_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|&version| version == P2P_VERSION);
+    let turn_available = p2p_version.is_some() && state.turn_endpoint.is_some();
+    let issuer = state
+        .turn_issuer
+        .as_ref()
+        .filter(|_| turn_available && turn::wants_grant(&headers))
+        .cloned();
+    let turn = TurnNegotiation {
+        ready: turn_available
+            && (issuer.is_some()
+                || headers
+                    .get(TURN_CAPABILITY_HEADER)
+                    .is_some_and(|value| value == "1")),
+        issuer,
+    };
+    let stream_ready = headers
+        .get(FILE_STREAM_HEADER)
+        .is_some_and(|value| value == "1");
+    let offline_queue = headers
+        .get(OFFLINE_QUEUE_HEADER)
+        .is_some_and(|value| value == "1");
     ws.max_message_size(MAX_WS_MESSAGE_BYTES)
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
-        .on_upgrade(move |socket| handle_socket(socket, state, user_id, username, last_seen))
+        .on_upgrade(move |socket| {
+            handle_socket(
+                socket,
+                state,
+                user_id,
+                username,
+                last_seen,
+                p2p_version,
+                turn,
+                stream_ready,
+                offline_queue,
+            )
+        })
 }
 
 fn reject(msg: &str) -> axum::response::Response {
@@ -83,9 +135,14 @@ async fn handle_socket(
     user_id: i64,
     username: String,
     last_seen: i64,
+    p2p_version: Option<u16>,
+    turn: TurnNegotiation,
+    stream_ready: bool,
+    offline_queue: bool,
 ) {
     let (mut sender, mut receiver) = socket.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerMsg>();
+    let (stream_tx, mut stream_rx) = mpsc::channel(8);
     // axum 0.8 wraps ping/pong payloads in `Bytes` (text in `Utf8Bytes`).
     // Carry `Bytes` end-to-end so pong replies need no copy.
     let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<axum::body::Bytes>();
@@ -93,21 +150,31 @@ async fn handle_socket(
 
     // Inherit the last known status for this user ("was Busy, reopened app").
     let initial_status = state.status_of(user_id);
+    // Queue authentication before other sessions can send to this socket.
+    let _ = tx.send(ServerMsg::AuthOk {
+        user_id,
+        username: username.clone(),
+        last_seen,
+        p2p_version,
+        file_stream: stream_ready,
+        stun_server: p2p_version.and(state.stun_server),
+        turn_endpoint: state.turn_endpoint.filter(|_| turn.ready),
+        turn_credentials: turn.issuer.as_ref().map(|issuer| issuer.issue(user_id)),
+    });
     let _was_empty = state.add_session(
         user_id,
         OnlineSession {
             tx: tx.clone(),
             session_id,
             status: initial_status,
+            p2p_version,
+            turn_ready: turn.ready,
+            offline_queue,
+            stream_tx: stream_ready.then_some(stream_tx.clone()),
         },
     );
 
     // --- Initial handshake -------------------------------------------------
-    let _ = tx.send(ServerMsg::AuthOk {
-        user_id,
-        username: username.clone(),
-        last_seen,
-    });
     let _ = tx.send(ServerMsg::StatusUpdate {
         user_id,
         status: initial_status,
@@ -126,9 +193,7 @@ async fn handle_socket(
     let _ = tx.send(ServerMsg::Peers {
         peers: resolve_peers(&state, &peers).await,
     });
-    let _ = tx.send(ServerMsg::PendingChats {
-        users: resolve_peers(&state, &pending).await,
-    });
+    let _ = tx.send(ServerMsg::RefreshPendingChats);
     let _ = tx.send(ServerMsg::Blocked {
         users: resolve_peers(&state, &blocked).await,
     });
@@ -136,9 +201,9 @@ async fn handle_socket(
     // Ship each known peer's profile (ONE batched DB pass, not N queries).
     let mut profile_ids: Vec<i64> = peers
         .iter()
-        .chain(pending.iter())
-        .chain(blocked.iter())
         .copied()
+        .chain(pending.iter().map(|(id, _)| *id))
+        .chain(blocked.iter().copied())
         .collect();
     profile_ids.sort_unstable();
     profile_ids.dedup();
@@ -149,6 +214,37 @@ async fn handle_socket(
             display_name: dn,
             avatar: av,
         });
+    }
+
+    // Queue items are replayed until the receiving client confirms that each
+    // one is in its local SQLite history. Re-check current relationship and
+    // block state before putting a stored payload on the wire.
+    if offline_queue {
+        if let Ok(pending) = state
+            .db
+            .pending_offline_messages(user_id, now_ms(), 1000)
+            .await
+        {
+            for item in pending {
+                let access = state.db.send_context(item.from, user_id).await;
+                if access.blocked || !matches!(access.relationship, Some((_, true))) {
+                    state
+                        .db
+                        .discard_offline_message(user_id, item.queue_id)
+                        .await;
+                    continue;
+                }
+                let _ = tx.send(ServerMsg::Message {
+                    id: item.id,
+                    from: item.from,
+                    ts: item.ts,
+                    edit_ts: item.ts,
+                    kind: MessageKind::Text,
+                    payload: item.payload,
+                    queue_id: Some(item.queue_id),
+                });
+            }
+        }
     }
 
     // Announce presence to all related contacts on EVERY new session.
@@ -174,34 +270,53 @@ async fn handle_socket(
     }
 
     // --- Outbound pump -----------------------------------------------------
+    let turn_ready = turn.ready;
+    let outbound_db = state.db.clone();
     let mut send_task = tokio::spawn(async move {
+        let mut refresh =
+            time::interval_at(Instant::now() + turn::REFRESH_PERIOD, turn::REFRESH_PERIOD);
+        refresh.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
+            let msg = tokio::select! {
                 Some(payload) = pong_rx.recv() => {
                     if sender.send(Message::Pong(payload)).await.is_err() {
                         break;
                     }
+                    continue;
                 }
-                msg = rx.recv() => {
-                    match msg {
-                        Some(m) => {
-                            let is_close = matches!(m, ServerMsg::Close { .. });
-                            let s = match serde_json::to_string(&m) {
-                                Ok(s) => s,
-                                Err(_) => continue,
-                            };
-                            if sender.send(Message::Text(s.into())).await.is_err() {
-                                break;
-                            }
-                            if is_close {
-                                let _ = sender.send(Message::Close(None)).await;
-                                break;
-                            }
-                        }
-                        None => break,
+                msg = rx.recv() => msg,
+                Some(msg) = stream_rx.recv() => Some(msg),
+                _ = refresh.tick(), if turn.issuer.is_some() => {
+                    if outbound_db.get_user_by_id(user_id).await.is_none() {
+                        break;
                     }
+                    turn.issuer.as_ref().map(|issuer|
+                        ServerMsg::TurnCredentials { credentials: issuer.issue(user_id) }
+                    )
                 }
-                else => break,
+            };
+            let msg = match msg {
+                Some(ServerMsg::RefreshPendingChats) => ServerMsg::PendingChats {
+                    users: outbound_db
+                        .list_pending_chats(user_id)
+                        .await
+                        .into_iter()
+                        .map(|(id, username)| PeerInfo { id, username })
+                        .collect(),
+                },
+                Some(msg) => msg,
+                None => break,
+            };
+            let is_close = matches!(msg, ServerMsg::Close { .. });
+            let Ok(body) = serde_json::to_string(&msg) else {
+                continue;
+            };
+            if sender.send(Message::Text(body.into())).await.is_err() {
+                break;
+            }
+            if is_close {
+                let _ = sender.send(Message::Close(None)).await;
+                break;
             }
         }
     });
@@ -238,11 +353,29 @@ async fn handle_socket(
                         }
                         continue;
                     }
+                    if kind == "p2p_signal" && t.len() > MAX_P2P_SIGNAL_BYTES {
+                        continue;
+                    }
+                    if kind == "file_stream"
+                        && (!stream_ready || t.len() > MAX_STREAM_MESSAGE_BYTES)
+                    {
+                        continue;
+                    }
                     let cm: ClientMsg = match serde_json::from_str(&t) {
                         Ok(c) => c,
                         Err(_) => continue,
                     };
-                    handle_client(cm, user_id, session_id, &state2, &tx2).await;
+                    handle_client(
+                        cm,
+                        user_id,
+                        session_id,
+                        p2p_version,
+                        turn_ready,
+                        offline_queue,
+                        &state2,
+                        &tx2,
+                    )
+                    .await;
                 }
                 Message::Ping(payload) => {
                     let _ = pong_tx.send(payload);
@@ -282,17 +415,68 @@ async fn handle_client(
     cm: ClientMsg,
     me_id: i64,
     session_id: u64,
+    p2p_version: Option<u16>,
+    turn_ready: bool,
+    offline_queue: bool,
     state: &AppState,
     tx: &mpsc::UnboundedSender<ServerMsg>,
 ) {
     match cm {
+        ClientMsg::P2pSignal { to, signal } => {
+            if let Some(version) =
+                p2p_version.filter(|_| signal.turn_candidate.is_none() || turn_ready)
+            {
+                handle_p2p_signal(me_id, session_id, to, version, signal, state).await;
+            }
+        }
+        ClientMsg::FileStream {
+            to,
+            reply_to,
+            packet,
+        } => {
+            if to != me_id && !packet.is_empty() {
+                let access = state.db.send_context(me_id, to).await;
+                if access.exists
+                    && !access.blocked
+                    && matches!(access.relationship, Some((_, true)))
+                {
+                    state.relay_file_block(
+                        to,
+                        reply_to,
+                        ServerMsg::FileStream {
+                            from: me_id,
+                            from_session: session_id,
+                            packet,
+                        },
+                    );
+                }
+            }
+        }
         ClientMsg::Send {
             to,
             id,
             ts,
             kind,
             payload,
-        } => handle_send(me_id, to, id, ts, kind, payload, state, tx).await,
+            encrypted,
+        } => {
+            handle_send(
+                me_id,
+                to,
+                id,
+                ts,
+                kind,
+                payload,
+                encrypted,
+                offline_queue,
+                state,
+                tx,
+            )
+            .await
+        }
+        ClientMsg::AckDelivery { queue_id } => {
+            let _ = state.db.acknowledge_offline_message(me_id, queue_id).await;
+        }
         ClientMsg::Edit {
             to,
             id,
@@ -327,10 +511,7 @@ async fn handle_client(
             before,
         } => handle_pull_history(me_id, from, since, limit, before, state, tx).await,
         ClientMsg::ListPending => {
-            let ids = state.db.list_pending_chats(me_id).await;
-            let _ = tx.send(ServerMsg::PendingChats {
-                users: resolve_peers(state, &ids).await,
-            });
+            let _ = tx.send(ServerMsg::RefreshPendingChats);
         }
         ClientMsg::DeleteAccount { password } => {
             handle_delete_account(me_id, &password, state, tx).await
@@ -430,6 +611,42 @@ async fn handle_client(
     }
 }
 
+async fn handle_p2p_signal(
+    from: i64,
+    from_session: u64,
+    to: i64,
+    version: u16,
+    signal: P2pSignal,
+    state: &AppState,
+) {
+    if from == to
+        || !signal.is_valid()
+        || signal.stun_candidate.is_some() && state.stun_server.is_none()
+        || signal.turn_candidate.is_some_and(|candidate| {
+            !state
+                .turn_endpoint
+                .is_some_and(|endpoint| endpoint.permits(candidate))
+        })
+    {
+        return;
+    }
+    let context = state.db.send_context(from, to).await;
+    if !context.exists || context.blocked || !matches!(context.relationship, Some((_, true))) {
+        return;
+    }
+    state.send_p2p_signal(
+        to,
+        signal.reply_to,
+        version,
+        signal.turn_candidate.is_some(),
+        ServerMsg::P2pSignal {
+            from,
+            from_session,
+            signal,
+        },
+    );
+}
+
 /// Broadcast PeerOnline to both sides of a peer pair.
 ///
 /// The "are they online?" check is on the SUBJECT of each notification,
@@ -499,6 +716,8 @@ async fn handle_send(
     ts: i64,
     kind: MessageKind,
     payload: String,
+    encrypted: bool,
+    offline_queue_capable: bool,
     state: &AppState,
     tx: &mpsc::UnboundedSender<ServerMsg>,
 ) {
@@ -508,9 +727,9 @@ async fn handle_send(
         });
         return;
     }
-    if payload.is_empty() {
+    if payload.is_empty() || id.is_empty() || id.len() > 128 {
         let _ = tx.send(ServerMsg::Error {
-            msg: "empty message".into(),
+            msg: "invalid message".into(),
         });
         return;
     }
@@ -526,7 +745,9 @@ async fn handle_send(
     }
     let deliverable = match ctx.relationship {
         None => {
-            state.db.ensure_relationship_initiated(me_id, to_id).await;
+            if state.db.ensure_relationship_initiated(me_id, to_id).await {
+                state.send_to_user(to_id, ServerMsg::RefreshPendingChats);
+            }
             false
         }
         Some((initiator_id, established)) => {
@@ -534,22 +755,243 @@ async fn handle_send(
             if implicit_accept {
                 state.db.establish_relationship(me_id, to_id).await;
                 notify_peer_pair(state, me_id, to_id).await;
+                state.send_to_user(me_id, ServerMsg::RefreshPendingChats);
             }
             established || implicit_accept
         }
     };
     if deliverable {
-        state.send_to_user(
+        let queueable = kind == MessageKind::Text
+            && encrypted
+            && payload.len() <= MAX_OFFLINE_PAYLOAD_BYTES
+            && looks_like_e2e_payload(&payload);
+        let connected = state.is_online(to_id);
+        let persist_before_delivery =
+            queueable && (!connected || state.has_offline_queue_session(to_id));
+
+        if persist_before_delivery {
+            match state
+                .db
+                .enqueue_offline_message(me_id, to_id, &id, ts, &payload, now_ms())
+                .await
+            {
+                Ok(Some(queue_id)) => {
+                    // This is a durable queue item even if the socket drops
+                    // before the recipient commits it to local history.
+                    state.send_to_user(
+                        to_id,
+                        ServerMsg::Message {
+                            id,
+                            from: me_id,
+                            ts,
+                            edit_ts: ts,
+                            kind,
+                            payload,
+                            queue_id: Some(queue_id),
+                        },
+                    );
+                    return;
+                }
+                Ok(None) | Err(_) if !connected => {
+                    send_offline_rejection(
+                        tx,
+                        offline_queue_capable,
+                        &id,
+                        to_id,
+                        "queue_unavailable",
+                    );
+                    return;
+                }
+                Ok(None) | Err(_) => {}
+            }
+        }
+
+        let sent = state.send_to_user(
             to_id,
             ServerMsg::Message {
-                id,
+                id: id.clone(),
                 from: me_id,
                 ts,
                 edit_ts: ts,
                 kind,
-                payload,
+                payload: payload.clone(),
+                queue_id: None,
             },
         );
+        if sent == 0 {
+            if !queueable {
+                send_offline_rejection(
+                    tx,
+                    offline_queue_capable,
+                    &id,
+                    to_id,
+                    "encryption_required",
+                );
+                return;
+            }
+            if state
+                .db
+                .enqueue_offline_message(me_id, to_id, &id, ts, &payload, now_ms())
+                .await
+                .is_err()
+            {
+                send_offline_rejection(tx, offline_queue_capable, &id, to_id, "storage_error");
+            }
+        }
+    }
+}
+
+fn send_offline_rejection(
+    tx: &mpsc::UnboundedSender<ServerMsg>,
+    queue_capable: bool,
+    id: &str,
+    to: i64,
+    reason: &str,
+) {
+    if queue_capable {
+        let _ = tx.send(ServerMsg::SendRejected {
+            id: id.to_string(),
+            to,
+            reason: reason.to_string(),
+        });
+    } else {
+        let message = match reason {
+            "encryption_required" => "offline delivery requires an end-to-end encrypted text chat",
+            "queue_unavailable" => {
+                "offline message queue is full or the message exceeds its size limit"
+            }
+            _ => "offline message could not be saved",
+        };
+        let _ = tx.send(ServerMsg::Error {
+            msg: message.into(),
+        });
+    }
+}
+
+fn looks_like_e2e_payload(payload: &str) -> bool {
+    STANDARD
+        .decode(payload)
+        .is_ok_and(|bytes| bytes.len() >= 29 && STANDARD.encode(bytes) == payload)
+}
+
+#[cfg(test)]
+mod offline_payload_tests {
+    use super::{handle_send, looks_like_e2e_payload};
+    use crate::{
+        db::Database,
+        protocol::{ClientMsg, MessageKind, ServerMsg, UserStatus},
+        state::{AppState, OnlineSession},
+    };
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use dashmap::DashMap;
+    use std::{net::SocketAddrV4, sync::Arc};
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn offline_queue_accepts_only_canonical_cipher_envelopes() {
+        assert!(!looks_like_e2e_payload("plain text"));
+        assert!(!looks_like_e2e_payload(&STANDARD.encode([0u8; 28])));
+        assert!(looks_like_e2e_payload(&STANDARD.encode([0u8; 29])));
+        assert!(!looks_like_e2e_payload(&format!(
+            "{} ",
+            STANDARD.encode([0u8; 29])
+        )));
+    }
+
+    #[test]
+    fn older_clients_default_to_non_queueable_sends() {
+        let message: ClientMsg = serde_json::from_value(serde_json::json!({
+            "type": "send",
+            "to": 7,
+            "id": "legacy-id",
+            "ts": 1,
+            "kind": "text",
+            "payload": "legacy-payload"
+        }))
+        .unwrap();
+        assert!(matches!(
+            message,
+            ClientMsg::Send {
+                encrypted: false,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn encrypted_text_waits_offline_then_is_deleted_after_client_ack() {
+        let db = Database::open(":memory:").unwrap();
+        let from = db.create_user("sender", "hash").await.unwrap();
+        let to = db.create_user("recipient", "hash").await.unwrap();
+        db.ensure_relationship_initiated(from, to).await;
+        db.establish_relationship(from, to).await;
+        let state = AppState {
+            db: db.clone(),
+            stun_server: None::<SocketAddrV4>,
+            turn_endpoint: None,
+            turn_issuer: None,
+            online: Arc::new(DashMap::new()),
+            user_status: Arc::new(DashMap::new()),
+            pulls: Arc::new(DashMap::new()),
+        };
+        let (sender_tx, _sender_rx) = mpsc::unbounded_channel();
+        let ciphertext = STANDARD.encode([7u8; 29]);
+
+        handle_send(
+            from,
+            to,
+            "message-1".into(),
+            crate::util::now_ms(),
+            MessageKind::Text,
+            ciphertext.clone(),
+            true,
+            true,
+            &state,
+            &sender_tx,
+        )
+        .await;
+        let pending = db
+            .pending_offline_messages(to, crate::util::now_ms(), 10)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+
+        let (peer_tx, mut peer_rx) = mpsc::unbounded_channel();
+        state.online.insert(
+            to,
+            vec![OnlineSession {
+                tx: peer_tx,
+                session_id: 7,
+                status: UserStatus::Online,
+                p2p_version: None,
+                turn_ready: false,
+                offline_queue: true,
+                stream_tx: None,
+            }],
+        );
+        handle_send(
+            from,
+            to,
+            "message-1".into(),
+            crate::util::now_ms(),
+            MessageKind::Text,
+            ciphertext,
+            true,
+            true,
+            &state,
+            &sender_tx,
+        )
+        .await;
+        let Some(ServerMsg::Message { queue_id, .. }) = peer_rx.recv().await else {
+            panic!("expected a persisted message delivery");
+        };
+        let queue_id = queue_id.expect("queue delivery must carry its ACK id");
+        assert!(db.acknowledge_offline_message(to, queue_id).await.unwrap());
+        assert!(db
+            .pending_offline_messages(to, crate::util::now_ms(), 10)
+            .await
+            .unwrap()
+            .is_empty());
     }
 }
 
@@ -590,6 +1032,7 @@ async fn handle_edit(
             edit_ts,
             kind,
             payload,
+            queue_id: None,
         },
     );
 }
@@ -694,6 +1137,7 @@ async fn handle_history_response(
     if !established {
         state.db.establish_relationship(me_id, to_id).await;
         notify_peer_pair(state, me_id, to_id).await;
+        state.send_to_user(to_id, ServerMsg::RefreshPendingChats);
     }
     state.send_to_user(
         to_id,
@@ -741,6 +1185,10 @@ async fn handle_block(
         return;
     }
     state.db.add_block(me_id, target_id).await;
+    state
+        .db
+        .discard_offline_messages_between(me_id, target_id)
+        .await;
     let ids = state.db.list_blocks(me_id).await;
     let _ = tx.send(ServerMsg::Blocked {
         users: resolve_peers(state, &ids).await,

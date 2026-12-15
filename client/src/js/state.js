@@ -1,6 +1,33 @@
 export const NOTES_PEER = 0;
 export const INITIAL_LIMIT = 50;
 
+const DELIVERY_ROUTE_LABELS = {
+  lan: "Direct LAN",
+  internet: "Direct Internet",
+  turn: "TURN relay",
+  server: "Server",
+  server_stream: "Server",
+};
+
+export function deliveryRouteLabel(route) {
+  return DELIVERY_ROUTE_LABELS[route] ?? "";
+}
+
+export function preserveDeliveryRoute(current, incoming) {
+  const route = current?.delivery_route;
+  if (!route) return incoming;
+  const peerConfirmed = route === "lan" || route === "internet" || route === "turn" || route === "server_stream";
+  // A receipt can update the cache while an older send or history snapshot is in flight.
+  if (!incoming.delivery_route || (peerConfirmed && incoming.delivery_route === "server")) {
+    return {
+      ...incoming,
+      delivery_route: route,
+      direct_pending: peerConfirmed ? false : incoming.direct_pending,
+    };
+  }
+  return incoming;
+}
+
 const STATUS_KEY = "chat_my_status";
 const VALID_STATUS = new Set(["online", "away", "busy", "invisible"]);
 
@@ -21,9 +48,15 @@ export function persistMyStatus(status) {
 }
 
 export const state = {
+  developmentBuild: false,
+
   // Logged-in user (id + username). Populated on auth-ok.
   meId: null,
   meName: null,
+  sessionId: null,
+  connectionId: null,
+  serverConnected: false,
+  directPeers: new Map(),
 
   // Current chat peer ID (number) or NOTES_PEER (0).
   currentPeer: null,
@@ -73,6 +106,10 @@ export const state = {
 export function resetState() {
   state.meId = null;
   state.meName = null;
+  state.sessionId = null;
+  state.connectionId = null;
+  state.serverConnected = false;
+  state.directPeers.clear();
   state.currentPeer = null;
   state.peers.clear();
   state.pending.clear();

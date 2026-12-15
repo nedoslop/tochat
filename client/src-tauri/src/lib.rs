@@ -4,9 +4,13 @@ mod audio;
 mod commands;
 mod crypto;
 mod db;
+mod file_transfer;
+mod p2p;
 mod protocol;
 mod sound;
 mod state;
+mod stream_file;
+mod tls;
 mod util;
 mod ws;
 
@@ -30,17 +34,34 @@ pub fn run() {
             let theme = read_theme(&dir);
             commands::apply_window_theme(app.handle(), &theme);
             let state = AppState::new(app.handle().clone(), dir);
-            app.manage(Arc::new(state));
+            let state = Arc::new(state);
+            let weak = Arc::downgrade(&state);
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    let Some(state) = weak.upgrade() else { return };
+                    state.files.expire().await;
+                }
+            });
+            app.manage(state);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::register,
             commands::connect,
             commands::disconnect,
+            commands::request_reconnect,
+            commands::direct_chat_peers,
             commands::is_window_focused,
             commands::check_notifications_enabled,
+            commands::send_p2p_signal,
+            commands::check_lan_connection,
+            commands::set_auto_lan_peer,
+            commands::send_direct_test_text,
             commands::send_message,
+            commands::retry_text_message,
             commands::send_media,
+            commands::cancel_file_transfer,
             commands::edit_message,
             commands::delete_message,
             commands::pull_history,
@@ -64,11 +85,18 @@ pub fn run() {
             commands::unblock_user,
             commands::list_blocked,
             commands::generate_psk,
+            commands::generate_psk_qr_svg,
+            commands::scan_psk_qr_image,
             commands::set_profile,
             commands::resolve_user,
             commands::get_peer,
             commands::list_local_peers,
             commands::save_data_url,
+            file_transfer::begin_file_upload,
+            file_transfer::append_file_upload,
+            file_transfer::discard_file_upload,
+            file_transfer::finish_file_upload,
+            file_transfer::save_streamed_file,
             commands::audio_play,
             commands::audio_probe,
             commands::audio_pause,

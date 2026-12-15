@@ -1,3 +1,4 @@
+import { refreshLanDiscovery } from "./lan.js";
 import { invoke } from "./api.js";
 import {
   state,
@@ -6,8 +7,9 @@ import {
   INITIAL_LIMIT,
   totalUnread,
   displayName,
+  preserveDeliveryRoute,
 } from "./state.js";
-import { toast, dataUrlBytes, extFromDataUrl } from "./utils.js";
+import { toast, extFromDataUrl } from "./utils.js";
 import { showConfirm, showPrompt } from "./dialog.js";
 import {
   renderSidebar,
@@ -50,6 +52,12 @@ export async function login() {
       password,
       status: state.myStatus,
     });
+    try {
+      const url = new URL(baseUrl);
+      if (["http:", "https:"].includes(url.protocol) && !url.username && !url.password) {
+        localStorage.setItem("tochat.lastServerUrl", baseUrl);
+      }
+    } catch (_) {}
   } catch (e) {
     toast("Login error: " + e);
   }
@@ -62,11 +70,16 @@ export async function logout() {
   resetToLogin();
 }
 
-export async function reloadUI() {
+export async function requestReconnect() {
+  if (state.sessionId === null) return;
   try {
-    await invoke("disconnect");
-  } catch (_) {}
-  resetToLogin();
+    await invoke("request_reconnect", {
+      sessionId: state.sessionId,
+      connectionId: state.connectionId,
+    });
+  } catch (error) {
+    toast("Reconnect error: " + error);
+  }
 }
 
 export async function deleteAccount() {
@@ -93,6 +106,7 @@ export async function deleteAccount() {
 export async function openNotes() {
   void stopAllAudio();
   state.currentPeer = NOTES_PEER;
+  refreshLanDiscovery();
   state.peers.add(NOTES_PEER);
   state.unread[NOTES_PEER] = 0;
   showChatView();
@@ -122,6 +136,7 @@ export async function openPeer(peerId) {
   void stopAllAudio();
   state.pending.delete(peerId);
   state.currentPeer = peerId;
+  refreshLanDiscovery();
   state.peers.add(peerId);
   state.unread[peerId] = 0;
   showChatView();
@@ -232,6 +247,7 @@ export async function unblockUser(userId) {
   try {
     await invoke("unblock_user", { userId });
     state.blocked.delete(userId);
+    if (state.currentPeer === userId) refreshLanDiscovery();
     renderSidebar();
     renderBlockedList();
     toast("User unblocked.");
@@ -243,12 +259,15 @@ export async function unblockUser(userId) {
 function mergeSent(peerId, msg) {
   const cache = state.msgCache[peerId] || (state.msgCache[peerId] = []);
   const idx = cache.findIndex((x) => x.id === msg.id);
-  if (idx >= 0) cache[idx] = msg;
+  if (idx >= 0) cache[idx] = preserveDeliveryRoute(cache[idx], msg);
   else cache.push(msg);
 }
 
+let sendingText = false;
+
+
 export async function send() {
-  if (state.currentPeer === null) return;
+  if (state.currentPeer === null || sendingText) return;
   if (state.blocked.has(state.currentPeer)) {
     return toast(
       "You cannot send messages to a blocked user. Unblock them first.",
@@ -260,24 +279,65 @@ export async function send() {
   const peer = state.currentPeer;
   if (peer === null || !Number.isInteger(peer) || peer < 0) return;
 
+  const sessionId = state.sessionId;
+  const sendButton = document.getElementById("send-btn");
+  sendingText = true;
+  sendButton.disabled = true;
   try {
     const msg = await invoke("send_message", { to: peer, text });
-    input.value = "";
-    input.style.height = "auto";
+    if (state.sessionId !== sessionId) return;
+    if (state.currentPeer === peer && input.value === text) {
+      input.value = "";
+      input.style.height = "auto";
+    }
     if (peer !== NOTES_PEER) {
       state.pending.delete(peer);
       state.peers.add(peer);
     }
     mergeSent(peer, msg);
     renderSidebar();
-    if (state.currentPeer === peer) renderMessages();
+    if (state.currentPeer === peer) {
+      renderMessages();
+    }
   } catch (e) {
-    toast("Send error: " + e);
+    if (state.sessionId === sessionId) toast("Send error: " + e);
+  } finally {
+    sendingText = false;
+    sendButton.disabled = false;
+  }
+}
+
+export async function retryTextMessage(id) {
+  const peer = state.currentPeer;
+  if (!Number.isInteger(peer) || peer <= 0 || state.blocked.has(peer)) return;
+  const isText = state.msgCache[peer]?.find((message) => message.id === id)?.kind === "text";
+  if (isText && sendingText) return;
+  const sessionId = state.sessionId;
+  const sendButton = document.getElementById("send-btn");
+  if (isText) {
+    sendingText = true;
+    sendButton.disabled = true;
+  }
+  try {
+    const msg = await invoke("retry_text_message", { peer, id });
+    if (state.sessionId !== sessionId) return;
+    mergeSent(peer, msg);
+    if (state.currentPeer === peer) {
+      renderMessages();
+    }
+  } catch (e) {
+    if (state.sessionId === sessionId) toast("Retry error: " + e);
+  } finally {
+    if (isText) {
+      sendingText = false;
+      sendButton.disabled = false;
+    }
   }
 }
 
 export async function sendMedia(kind, payload) {
   const peer = state.currentPeer;
+  const sessionId = state.sessionId;
   if (peer === null || !Number.isInteger(peer) || peer < 0) return;
   if (state.blocked.has(peer)) {
     return toast(
@@ -286,6 +346,7 @@ export async function sendMedia(kind, payload) {
   }
   try {
     const msg = await invoke("send_media", { to: peer, kind, payload });
+    if (state.sessionId !== sessionId) return;
     if (peer !== NOTES_PEER) {
       state.pending.delete(peer);
       state.peers.add(peer);
@@ -294,7 +355,7 @@ export async function sendMedia(kind, payload) {
     renderSidebar();
     if (state.currentPeer === peer) renderMessages();
   } catch (e) {
-    toast(`Send ${kind} error: ` + e);
+    if (state.sessionId === sessionId) toast(`Send ${kind} error: ` + e);
   }
 }
 
@@ -347,19 +408,48 @@ export async function sendAudio(dataUrl, originalName) {
   await sendMedia("audio", payload);
 }
 
+const UPLOAD_BLOCK = 256 * 1024;
+const LEGACY_NOTES_LIMIT = 16 * 1024 * 1024;
+
+function fileDataUrl(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result || ""));
+    reader.onerror = () => reject(reader.error || new Error("read error"));
+    reader.readAsDataURL(blob);
+  });
+}
+
 export async function sendFile(file) {
-  const dataUrl = await new Promise((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => resolve(String(r.result || ""));
-    r.onerror = () => reject(r.error || new Error("read error"));
-    r.readAsDataURL(file);
+  const peer = state.currentPeer;
+  const sessionId = state.sessionId;
+  if (peer === null || sessionId === null || state.blocked.has(peer)) return;
+  if (peer === NOTES_PEER && file.size <= LEGACY_NOTES_LIMIT) {
+    const data = await fileDataUrl(file);
+    if (state.sessionId === sessionId && state.currentPeer === peer) {
+      await sendMedia("file", JSON.stringify({ name: file.name || "file", size: file.size, data }));
+    }
+    return;
+  }
+
+  const id = await invoke("begin_file_upload", {
+    peer, sessionId, name: file.name || "file", size: file.size,
   });
-  const payload = JSON.stringify({
-    name: file.name || "file",
-    size: file.size || dataUrlBytes(dataUrl),
-    data: dataUrl,
-  });
-  await sendMedia("file", payload);
+  try {
+    for (let offset = 0; offset < file.size; offset += UPLOAD_BLOCK) {
+      const url = await fileDataUrl(file.slice(offset, offset + UPLOAD_BLOCK));
+      await invoke("append_file_upload", { id, offset, data: url.slice(url.indexOf(",") + 1) });
+    }
+    const message = await invoke("finish_file_upload", { id });
+    if (state.sessionId !== sessionId) return;
+    if (peer > 0) state.peers.add(peer);
+    mergeSent(peer, message);
+    renderSidebar();
+    if (state.currentPeer === peer) renderMessages();
+    if (message.direct_pending) toast("File saved. Retry delivery when the other client is reachable.");
+  } finally {
+    await invoke("discard_file_upload", { id }).catch(() => {});
+  }
 }
 
 export async function editMessage(id) {
@@ -473,6 +563,7 @@ export async function blockUser() {
   try {
     await invoke("block_user", { userId: peer });
     state.blocked.add(peer);
+    if (state.currentPeer === peer) refreshLanDiscovery();
     renderSidebar();
     renderMessages();
     renderBlockedList();
@@ -576,6 +667,7 @@ function repaintSync(peer) {
  * has no cached presence for the initiator yet.
  */
 export async function autoPull(peer, { force = false } = {}) {
+  if (!state.serverConnected) return;
   peer = Number(peer);
   if (
     !Number.isInteger(peer) ||
@@ -614,6 +706,7 @@ export async function autoPull(peer, { force = false } = {}) {
   // Single fallback timer: if the peer never replies (went offline mid-
   // pull, dropped reply), release the flag so the next presence event can
   // retry. `history-received` / `peer-offline` clear it much sooner.
+  if (!state.serverConnected || !state.syncingPeers.has(peer)) return;
   const t = setTimeout(() => {
     delete state.syncTimers[peer];
     if (state.syncingPeers.delete(peer)) repaintSync(peer);
@@ -624,6 +717,7 @@ export async function autoPull(peer, { force = false } = {}) {
 export function closeCurrentChat() {
   void stopAllAudio();
   state.currentPeer = null;
+  refreshLanDiscovery();
   renderSidebar();
   updateChatHeader();
   renderMessages();
@@ -714,6 +808,9 @@ export function resetToLogin() {
   document.getElementById("chat-menu").hidden = true;
   document.getElementById("blocked-view").hidden = true;
   document.getElementById("pending-view").hidden = true;
+  const transfer = document.getElementById("file-transfer");
+  transfer.hidden = true;
+  delete transfer.dataset.id;
   closeSidebar();
   renderSidebar();
   renderMessages();

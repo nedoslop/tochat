@@ -2,10 +2,11 @@ mod auth;
 mod db;
 mod protocol;
 mod state;
+mod turn;
 mod util;
 mod ws;
 
-use std::sync::Arc;
+use std::{net::SocketAddrV4, sync::Arc};
 
 use axum::{
     routing::{get, post},
@@ -40,18 +41,67 @@ struct Args {
     /// Path to the SQLite database file.
     #[arg(long, env = "CHAT_DB", default_value = "chat.db")]
     db: String,
+
+    /// IPv4 address and UDP port of a STUN service reachable by clients.
+    #[arg(long, env = "CHAT_STUN_SERVER")]
+    stun_server: Option<SocketAddrV4>,
+
+    /// TURN listener whose IPv4 address is also used for the relay allocations.
+    #[arg(long, env = "CHAT_TURN_SERVER")]
+    turn_server: Option<SocketAddrV4>,
+
+    #[arg(long, env = "CHAT_TURN_RELAY_MIN", default_value_t = 49300)]
+    turn_relay_min: u16,
+
+    #[arg(long, env = "CHAT_TURN_RELAY_MAX", default_value_t = 49331)]
+    turn_relay_max: u16,
+
+    /// Path to the coturn shared secret. Requires a loopback listener behind a TLS proxy.
+    #[arg(long, env = "CHAT_TURN_SECRET_FILE", requires = "turn_server")]
+    turn_secret_file: Option<std::path::PathBuf>,
 }
 
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
+    if args.stun_server.is_some_and(|server| server.port() == 0) {
+        panic!("the STUN server must have a non-zero UDP port");
+    }
 
+    let turn_endpoint = args.turn_server.map(|server| {
+        assert!(
+            server.port() != 0
+                && !server.ip().is_unspecified()
+                && !server.ip().is_multicast()
+                && !server.ip().is_broadcast()
+                && args.turn_relay_min != 0
+                && args.turn_relay_min <= args.turn_relay_max,
+            "invalid TURN address or relay port range",
+        );
+        protocol::TurnEndpoint {
+            server,
+            relay_min: args.turn_relay_min,
+            relay_max: args.turn_relay_max,
+        }
+    });
+    let turn_issuer = args.turn_secret_file.map(|path| {
+        assert!(
+            args.host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()),
+            "TURN credential issuance requires a loopback bind address behind a TLS proxy",
+        );
+        Arc::new(turn::TurnIssuer::from_file(&path).expect("failed to read the TURN shared secret"))
+    });
     let db = Database::open(&args.db).expect("failed to open database");
     let state = AppState {
         db,
         online: Arc::new(DashMap::new()),
         user_status: Arc::new(DashMap::new()),
         pulls: Arc::new(DashMap::new()),
+        stun_server: args.stun_server,
+        turn_endpoint,
+        turn_issuer,
     };
 
     let app = Router::new()

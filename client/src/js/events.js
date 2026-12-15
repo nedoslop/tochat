@@ -1,5 +1,6 @@
+import { refreshLanDiscovery } from "./lan.js";
 import { invoke, listen } from "./api.js";
-import { state, NOTES_PEER, INITIAL_LIMIT, persistMyStatus } from "./state.js";
+import { state, NOTES_PEER, INITIAL_LIMIT, persistMyStatus, preserveDeliveryRoute } from "./state.js";
 import { toast, avatarColor, initial } from "./utils.js";
 import { showAlert } from "./dialog.js";
 import {
@@ -17,6 +18,7 @@ import {
   clearSync,
   markReadIfViewing,
   resetToLogin,
+  requestReconnect,
   sendReadReceipt,
   refreshReadState,
   openPeer,
@@ -61,7 +63,7 @@ function mergeIntoCache(peerId, incoming) {
   const existing = state.msgCache[peerId] || [];
   const byId = new Map();
   for (const m of existing) byId.set(m.id, m);
-  for (const m of incoming) byId.set(m.id, m);
+  for (const m of incoming) byId.set(m.id, preserveDeliveryRoute(byId.get(m.id), m));
   const merged = [...byId.values()].sort(
     (a, b) => a.ts - b.ts || a.edit_ts - b.edit_ts,
   );
@@ -83,12 +85,91 @@ async function windowIsFocused() {
   }
 }
 
+let directPeerRefresh = 0;
+
+async function refreshDirectPeers() {
+  const sessionId = state.sessionId;
+  if (sessionId === null) return;
+  const request = ++directPeerRefresh;
+  try {
+    const peers = await invoke("direct_chat_peers");
+    if (state.sessionId !== sessionId || request !== directPeerRefresh) {
+      return;
+    }
+    const previousRoute = state.directPeers.get(state.currentPeer);
+    state.directPeers = new Map(peers);
+    if (previousRoute !== state.directPeers.get(state.currentPeer)) refreshLanDiscovery();
+    renderSidebar();
+    updateChatHeader();
+  } catch (_) {}
+}
+
 export async function setupEvents() {
+  const transfer = document.getElementById("file-transfer");
+  const transferLabel = document.getElementById("file-transfer-label");
+  const transferProgress = document.getElementById("file-transfer-progress");
+  const cancelTransfer = document.getElementById("cancel-file-transfer-btn");
+  cancelTransfer.addEventListener("click", async () => {
+    const id = transfer.dataset.id;
+    cancelTransfer.disabled = true;
+    try {
+      await invoke("cancel_file_transfer", { id });
+    } catch (e) {
+      if (transfer.dataset.id === id) cancelTransfer.disabled = false;
+      toast("Cancel error: " + e);
+    }
+  });
+  await listen("file-transfer-progress", ({ payload }) => {
+    if (state.sessionId !== payload.session_id) return;
+    const route = {
+      lan: "LAN",
+      internet: "Internet P2P",
+      turn: "TURN",
+      server_stream: "Server relay",
+      preparing: "Preparing file",
+    }[payload.route]
+      || payload.route;
+    const attempt = String(payload.attempt);
+    if (transfer.dataset.id !== payload.id ||
+        transfer.dataset.attempt !== attempt ||
+        transfer.dataset.route !== (route || "")) {
+      transfer.dataset.id = payload.id;
+      transfer.dataset.attempt = attempt;
+      transfer.dataset.route = route || "";
+      cancelTransfer.disabled = false;
+    }
+    const awaitingReceipt = route && payload.route !== "preparing" && payload.sent === payload.total;
+    if (awaitingReceipt) cancelTransfer.disabled = true;
+    let status = route || "Waiting for a connection";
+    if (awaitingReceipt) status += " · Waiting for delivery confirmation";
+    transferLabel.textContent = `${payload.name} · ${status}`;
+    transferProgress.max = Math.max(1, payload.total);
+    if (route) {
+      transferProgress.value = awaitingReceipt ? transferProgress.max : payload.sent;
+    } else {
+      transferProgress.removeAttribute("value");
+    }
+    transfer.hidden = false;
+  });
+  await listen("file-transfer-ended", ({ payload }) => {
+    if (state.sessionId !== payload.session_id || transfer.dataset.id !== payload.id) return;
+    transfer.hidden = true;
+    delete transfer.dataset.id;
+  });
+  await listen("direct-test-text", ({ payload }) => {
+    if (state.currentPeer === payload.peer && !state.blocked.has(payload.peer)) {
+      toast("Direct test text: " + payload.text, 10000);
+    }
+  });
   await setupAudioEvents();
 
   await listen("auth-ok", async (e) => {
     state.meId = e.payload.user_id;
     state.meName = e.payload.username;
+    state.sessionId = e.payload.session_id;
+    state.connectionId = e.payload.connection_id;
+    state.serverConnected = true;
+    state.directPeers.clear();
     applyMyProfile();
 
     try {
@@ -165,10 +246,16 @@ export async function setupEvents() {
     renderSidebar();
   });
 
-  await listen("pending-chats", (e) => {
+  await listen("pending-chats", ({ payload }) => {
+    if (!state.serverConnected || state.sessionId !== payload.session_id ||
+        state.connectionId !== payload.connection_id) return;
+    const incoming = payload.users.filter(({ id }) => !state.peers.has(id));
+    if (incoming.length === state.pending.size && incoming.every(({ id, username }) =>
+      state.pending.has(id) && state.nameToId.get(username) === id
+    )) return;
     state.pending.clear();
-    for (const info of e.payload) {
-      if (!state.peers.has(info.id)) state.pending.add(info.id);
+    for (const info of incoming) {
+      state.pending.add(info.id);
       state.nameToId.set(info.username, info.id);
       if (!state.profiles[info.id]) {
         state.profiles[info.id] = {
@@ -183,6 +270,7 @@ export async function setupEvents() {
   });
 
   await listen("blocked", (e) => {
+    const wasBlocked = state.blocked.has(state.currentPeer);
     state.blocked.clear();
     for (const info of e.payload) {
       state.blocked.add(info.id);
@@ -196,6 +284,7 @@ export async function setupEvents() {
     }
     renderSidebar();
     renderBlockedList();
+    if (state.blocked.has(state.currentPeer) !== wasBlocked) refreshLanDiscovery();
   });
 
   await listen("profile", (e) => {
@@ -274,6 +363,7 @@ export async function setupEvents() {
     if (state.currentPeer === peer) {
       void stopAllAudio();
       state.currentPeer = null;
+      refreshLanDiscovery();
       renderMessages();
       updateChatHeader();
     }
@@ -299,13 +389,14 @@ export async function setupEvents() {
       edit_ts: m.edit_ts,
       kind: m.kind,
       payload: m.payload,
-      read: windowFocused && state.currentPeer === peerId,
+      delivery_route: m.delivery_route,
+      read: !!m.read || (windowFocused && state.currentPeer === peerId),
     };
-    if (idx >= 0) state.msgCache[peerId][idx] = entry;
+    if (idx >= 0) state.msgCache[peerId][idx] = preserveDeliveryRoute(state.msgCache[peerId][idx], entry);
     else state.msgCache[peerId].push(entry);
 
     const isOpen = state.currentPeer === peerId;
-    if (!isOpen || !windowFocused) {
+    if (idx < 0 && (!isOpen || !windowFocused)) {
       state.unread[peerId] = (state.unread[peerId] || 0) + 1;
       void updateBadge();
     }
@@ -469,17 +560,35 @@ export async function setupEvents() {
     toast(msg);
   });
 
+  await listen("delivery-failed", ({ payload }) => {
+    const peer = Number(payload.peer);
+    const message = state.msgCache[peer]?.find((item) => item.id === payload.id);
+    if (message) {
+      message.delivery_route = null;
+      message.direct_pending = true;
+    }
+    if (state.currentPeer === peer) renderMessages();
+    const reason = {
+      encryption_required: "Offline delivery requires chat encryption. Set the same key on both devices and retry.",
+      queue_unavailable: "Offline message queue is full or the message is too large. Retry later.",
+      storage_error: "The server could not save this offline message. Retry later.",
+    }[payload.reason] || "The server did not queue this message. Retry it.";
+    toast(reason);
+  });
+
   await listen("in-app-notification", (e) => {
     if (state.currentPeer === e.payload.peer) return;
     showInAppBanner(e.payload.title, e.payload.body, e.payload.peer);
   });
 
   await listen("session-closed", async (e) => {
-    const reason = String(e.payload || "");
+    const { session_id: sessionId, connection_id: connectionId, reason } = e.payload;
+    if (state.sessionId !== sessionId || (connectionId != null && state.connectionId !== connectionId)) return;
     if (reason === "account_deleted") {
       await showAlert("Your account has been deleted.", {
         title: "Account deleted",
       });
+      if (state.sessionId !== sessionId) return;
       try {
         await invoke("wipe_local_data");
       } catch (_) {}
@@ -489,26 +598,64 @@ export async function setupEvents() {
         "You were signed in from another window or device. This session has been closed.",
         { title: "Session closed" },
       );
+    } else if (reason === "sign_in_required") {
+      await showAlert("The server no longer recognizes this login. Sign in again.", {
+        title: "Sign-in required",
+      });
     } else {
       await showAlert("The server closed this session.", {
         title: "Session closed",
       });
     }
+    if (state.sessionId !== sessionId) return;
     try {
       await invoke("disconnect");
     } catch (_) {}
-    resetToLogin();
+    if (state.sessionId === sessionId) resetToLogin();
   });
 
-  await listen("disconnected", async (e) => {
-    const username = e.payload;
-    if (!state.meId) return;
-    if (username && state.meName && username !== state.meName) return;
-    try {
-      await invoke("disconnect");
-    } catch (_) {}
-    resetToLogin();
+  await listen("server-disconnected", ({ payload }) => {
+    if (state.sessionId !== payload.session_id || state.connectionId !== payload.connection_id) return;
+    state.serverConnected = false;
+    state.online.clear();
+    for (const peer of state.syncingPeers) clearSync(peer);
+    renderSidebar();
+    updateChatHeader();
+    toast("Server disconnected. Reconnecting…");
+    void refreshDirectPeers();
   });
+
+  await listen("server-reconnected", ({ payload }) => {
+    if (state.sessionId !== payload.session_id || payload.connection_id <= state.connectionId) return;
+    state.connectionId = payload.connection_id;
+    state.serverConnected = true;
+    refreshLanDiscovery();
+    void refreshDirectPeers();
+    renderSidebar();
+    updateChatHeader();
+    toast("Server reconnected.");
+  });
+
+  await listen("direct-peers-changed", () => void refreshDirectPeers());
+
+  await listen("direct-delivery-confirmed", ({ payload }) => {
+    if (state.sessionId !== payload.session_id) return;
+    const message = state.msgCache[payload.peer]?.find((item) => item.id === payload.id);
+    if (message) {
+      message.delivery_route = payload.delivery_route;
+      message.direct_pending = false;
+      if (state.currentPeer === payload.peer) renderMessages();
+    }
+  });
+
+  window.addEventListener("online", () => {
+    void requestReconnect();
+    refreshLanDiscovery();
+  });
+
+  window.setInterval(() => {
+    if (state.serverConnected) void invoke("list_pending").catch(() => {});
+  }, 15_000);
 
   // Recover read-marking whenever the user returns to the window/tab.
   // These are the safety net for the one-shot focus check at sync time.

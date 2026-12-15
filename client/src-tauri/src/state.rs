@@ -1,15 +1,17 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
-use tauri::AppHandle;
-use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+use tauri::{AppHandle, Emitter};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, RwLock};
 use tokio::task::JoinHandle;
 
 use crate::audio::AudioManager;
 use crate::crypto::{build_cipher, Cipher, EncryptionConfig, EncryptionMethod};
 use crate::db::Database;
+use crate::p2p::{DirectRoute, DirectSessions, LanProbe, PeerSignal, TurnAccess, TurnCredentials};
 use crate::protocol::{ClientMsg, UserStatus};
 
 /// Per-peer encryption: config + cached cipher.
@@ -57,6 +59,10 @@ impl EncryptionMap {
     pub fn cipher(&self, peer_id: i64) -> Option<&dyn Cipher> {
         self.ciphers.get(&peer_id).map(|b| b.as_ref())
     }
+
+    pub fn is_encrypted(&self, peer_id: i64) -> bool {
+        self.cipher(peer_id).is_some()
+    }
 }
 
 impl Default for EncryptionMap {
@@ -65,11 +71,53 @@ impl Default for EncryptionMap {
     }
 }
 
+type LookupWaiters = HashMap<String, Vec<oneshot::Sender<Option<i64>>>>;
+
 pub struct WsSession {
     pub id: u64,
     pub tx: mpsc::UnboundedSender<ClientMsg>,
+    pub p2p_ready: bool,
+    pub file_stream: bool,
+    pub local_ipv4: Option<Ipv4Addr>,
+    pub stun_server: Option<SocketAddrV4>,
+    pub turn: Option<TurnAccess>,
+    pub p2p_probes: HashMap<DirectRoute, LanProbe>,
+    pub profile_lookups: LookupWaiters,
+    pub pending_requested: bool,
     pub reader: JoinHandle<()>,
     pub writer: JoinHandle<()>,
+}
+
+impl WsSession {
+    pub fn cancel_p2p_probes(&mut self, matches_peer: impl Fn(i64) -> bool) {
+        self.p2p_probes.retain(|_, probe| !matches_peer(probe.peer));
+    }
+}
+
+#[derive(Default)]
+pub struct LanDiscovery {
+    pub session_id: u64,
+    pub revision: u64,
+    pub task: Option<(i64, JoinHandle<()>)>,
+    pub wan_offers: HashMap<DirectRoute, mpsc::Sender<PeerSignal>>,
+    pub blocked: HashSet<i64>,
+}
+
+impl LanDiscovery {
+    pub fn is_current_task(&self) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|(_, task)| task.id() == tokio::task::id())
+    }
+
+    pub fn cancel(&mut self, matches: impl Fn(i64) -> bool) {
+        if self.task.as_ref().is_some_and(|(peer, _)| matches(*peer)) {
+            if let Some((_, task)) = self.task.take() {
+                task.abort();
+                self.wan_offers.clear();
+            }
+        }
+    }
 }
 
 /// The currently logged-in user (id + username).
@@ -77,6 +125,12 @@ pub struct WsSession {
 pub struct Me {
     pub id: i64,
     pub username: String,
+}
+
+pub struct ActiveFileSend {
+    pub id: String,
+    pub peer: i64,
+    pub cancel: watch::Sender<bool>,
 }
 
 pub struct AppState {
@@ -90,17 +144,25 @@ pub struct AppState {
     pub db: RwLock<Option<Arc<Database>>>,
     pub me: RwLock<Option<Me>>,
     pub ws: Mutex<Option<WsSession>>,
+    pub lan_discovery: Mutex<LanDiscovery>,
+    pub direct_sessions: DirectSessions,
+    pub outgoing_file: Mutex<Option<ActiveFileSend>>,
+    pub files: crate::file_transfer::Transfers,
+    pub turn_credentials: Option<Arc<TurnCredentials>>,
     /// Per-peer encryption state (in memory; persisted in the local DB).
     pub encryption: RwLock<EncryptionMap>,
     pub my_status: RwLock<UserStatus>,
     pub ws_counter: AtomicU64,
-    /// In-flight `resolve_user` lookups keyed by username.
-    pub pending_lookups: Mutex<HashMap<String, oneshot::Sender<Option<i64>>>>,
+    pub login_id: watch::Sender<u64>,
+    pub reconnect_request: watch::Sender<()>,
+    pub login_lifecycle: Mutex<()>,
+    pub connection_id: watch::Sender<Option<u64>>,
 }
 
 impl AppState {
     pub fn new(app: AppHandle, data_dir: PathBuf) -> Self {
         let audio = AudioManager::new(app.clone());
+        let direct_app = app.clone();
         Self {
             app,
             data_dir,
@@ -109,10 +171,44 @@ impl AppState {
             db: RwLock::new(None),
             me: RwLock::new(None),
             ws: Mutex::new(None),
+            lan_discovery: Mutex::default(),
+            turn_credentials: TurnCredentials::from_environment().map(Arc::new),
+            outgoing_file: Mutex::new(None),
+            files: Default::default(),
+            direct_sessions: DirectSessions::new(move || {
+                let _ = direct_app.emit("direct-peers-changed", ());
+            }),
             encryption: RwLock::new(EncryptionMap::new()),
             my_status: RwLock::new(UserStatus::Online),
             ws_counter: AtomicU64::new(1),
-            pending_lookups: Mutex::new(HashMap::new()),
+            login_id: watch::channel(0).0,
+            reconnect_request: watch::channel(()).0,
+            login_lifecycle: Mutex::new(()),
+            connection_id: watch::channel(None).0,
+        }
+    }
+
+    pub async fn close_peer_p2p(&self, peer: i64) {
+        let mut ws = self.ws.lock().await;
+        if let Some(session) = ws.as_mut() {
+            session.cancel_p2p_probes(|id| id == peer);
+        }
+        self.close_direct_sessions(|id| id == peer).await;
+    }
+
+    pub async fn close_direct_sessions(&self, matches: impl Fn(i64) -> bool) {
+        self.cancel_outgoing_file(&matches).await;
+        self.files.close_peers(self, &matches).await;
+        let mut discovery = self.lan_discovery.lock().await;
+        discovery.cancel(&matches);
+        self.direct_sessions.close_matching(matches).await;
+    }
+
+    pub async fn cancel_outgoing_file(&self, matches: impl Fn(i64) -> bool) {
+        if let Some(active) = self.outgoing_file.lock().await.as_ref() {
+            if matches(active.peer) {
+                active.cancel.send_replace(true);
+            }
         }
     }
 
