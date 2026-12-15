@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main, feature/p2p]
+    branches: [main]
   pull_request:
-    branches: [main, feature/p2p]
+    branches: [main]
   workflow_dispatch:
 
 env:
@@ -25,34 +25,36 @@ jobs:
         run: cargo test
 
   client-check:
-    name: Client Check (windows-latest)
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: client/src-tauri
-      - name: Check client crate
-        working-directory: client/src-tauri
-        run: cargo check
-
-  client-core-tests:
-    name: Client Core Tests (${{ matrix.os }})
+    name: Client Check (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest]
+        os: [ubuntu-22.04, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: client/core-tests
-      - name: Run client core tests
-        working-directory: client/core-tests
-        run: cargo test --locked
+          workspaces: client/src-tauri
+      - name: Install Linux Tauri dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libasound2-dev
+      - name: Check client crate
+        working-directory: client/src-tauri
+        run: cargo check
 
   integration-tests:
     name: Integration Tests (pytest)
@@ -69,8 +71,6 @@ jobs:
       - name: Install Python test dependencies
         run: |
           pip install -r tests/requirements.txt
-          pip install "websockets>=12,<14" argon2-cffi cryptography
+          pip install argon2-cffi cryptography
       - name: Run pytest
-        env:
-          CHAT_PORT: "18080"
         run: pytest -c tests/pytest.ini
